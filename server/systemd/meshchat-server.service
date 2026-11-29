@@ -1,0 +1,33 @@
+# meshchat-server: MeshChat-compatible server (Python). A modified version of
+# MeshChat by KN6PLV/K7FPV, GPLv3 with AREDN additional terms; see
+# /opt/meshchat/server/meshchat_server/__init__.py.
+
+[Unit]
+Description=MeshChat-compatible server (modified version of MeshChat)
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=meshchat-server
+WorkingDirectory=/opt/meshchat/server
+ExecStart=/usr/bin/python3 -m meshchat_server --config /etc/meshchat-server.ini
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+SyslogIdentifier=meshchat-server
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
