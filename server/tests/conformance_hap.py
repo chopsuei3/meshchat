@@ -8,7 +8,7 @@
 
     python3 -m tests.conformance_hap [--config FILE] [--node HOST:PORT] [--zone NAME]
 
-Defaults come from the config's [sync] api_host and [meshchat] zone. Only
+Defaults: the config's [sync] discovery_host on port 8080, and its zone. Only
 actions that read state are requested (see READ_ONLY). messages,
 messages_version_ui and send_message are never called: the first two
 rewrite the node's users file and the last adds a message.
@@ -25,7 +25,7 @@ import time
 from urllib.parse import quote
 
 from meshchat_server import protocol
-from meshchat_server.config import load_config
+from meshchat_server.config import discovery_address, load_config
 from meshchat_server.http import http_get
 from meshchat_server.store import Store
 from meshchat_server.sync import Peer, base_name
@@ -89,11 +89,11 @@ def version_diff(lines, node_version):
 async def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=DEFAULT_CONFIG)
-    ap.add_argument("--node", help="HOST:PORT of the stock node (default: config api_host)")
+    ap.add_argument("--node", help="HOST:PORT of the stock node (default: discovery_host:8080)")
     ap.add_argument("--zone", help="zone name (default: config zone)")
     args = ap.parse_args()
     cfg = load_config(args.config)
-    host, port = (args.node or cfg.api_host).rsplit(":", 1)
+    host, port = (args.node or "%s:8080" % discovery_address(cfg.discovery_host)[0]).rsplit(":", 1)
     zone = args.zone or cfg.zone
     check = Check()
     print("Conformance against http://%s:%s (zone %r), read-only GETs only" % (host, port, zone))

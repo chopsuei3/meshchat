@@ -52,7 +52,7 @@ import secrets
 import time
 from urllib.parse import parse_qsl
 
-from . import protocol
+from . import discovery, protocol
 from .http import Response
 
 log = logging.getLogger("meshchat.api")
@@ -87,7 +87,7 @@ class State:
         self.store = store
         self.clock = clock
         self.sync_status = {}  # node -> epoch of last good sync
-        self.meshchat_nodes_lines = []  # last discovery answer, for meshchat_nodes
+        self.services = []  # MeshChat services last discovered, for meshchat_nodes
         self._window = None
         self._window_time = 0.0
 
@@ -334,9 +334,12 @@ class Api:
         return Response(200, [("Content-type", "application/json")], b"")
 
     def meshchat_nodes(self, req, params):
-        zone = params.get("zone_name", b"").decode("utf-8", "replace")
-        lines = self.state.meshchat_nodes_lines if zone == self.cfg.zone else []
-        return self.text(protocol.join_lines(lines))
+        # As upstream: every service in the named zone, this host included.
+        zone = params.get("zone_name")
+        if zone is None:
+            return self.text(b"")
+        nodes = discovery.zone_nodes(self.state.services, zone)
+        return self.text(protocol.join_lines([("%s\t%s" % node).encode("utf-8") for node in nodes]))
 
     def action_log(self, req, params):
         return Response(200, [("Content-type", "application/json")], b"[]\n")

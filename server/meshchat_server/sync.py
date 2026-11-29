@@ -42,8 +42,13 @@
 Per peer and per cycle, as upstream: users_raw, then messages_version, then
 messages_raw only when the versions differ. Differences from upstream:
 
-* The node list comes from a node's meshchat_nodes action (this host has no
-  /var/run/arednlink/services) and is refreshed every discovery_interval.
+* The node list comes from the discovery node's own sysinfo.json service
+  list (AREDN firmware, not the MeshChat package; this host has no
+  /var/run/arednlink/services), matched as upstream node_list() matches that
+  directory (see discovery.py), every discovery_interval. If the node cannot
+  be reached or gives a broken answer, the last known list stays in use,
+  across restarts too, and discovery is retried; only a real answer can
+  change it.
 * Peers' file lists (local_files_raw) are not fetched: file sharing is off.
 * The remote version is compared with surrounding whitespace stripped. The
   Lua loop compares the body including its trailing newline, so it never
@@ -55,17 +60,19 @@ messages_raw only when the versions differ. Differences from upstream:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-import re
+import time
 from urllib.parse import quote
 
-from . import protocol
+from . import discovery, protocol
+from .config import discovery_address
 from .http import ConnectFailed, HttpClientError, http_get
 
 log = logging.getLogger("meshchat.sync")
 
-_NODE_LINE = re.compile(rb"(\S+)\t([0-9]+)\s*\Z")
 _LOCAL_MESH = ".local.mesh"
+_SAVED_SERVICES = "discovery_services"  # meta row: the last good service list
 
 
 def base_name(name):
@@ -99,6 +106,11 @@ class Syncer:
         self._peer_ok = {}
         self._discovery_ok = None
         self._self_name = base_name(cfg.node)
+        self._discovery_addr = discovery_address(cfg.discovery_host) if cfg.discovery_host else None
+        self._sysinfo_path = None
+        self._saved_services = None
+        if state is not None:
+            self._restore()
 
     # -- discovery --------------------------------------------------------
 
@@ -115,36 +127,78 @@ class Syncer:
         return peers
 
     async def discover(self):
-        if not self.cfg.api_host or self.clock() < self._next_discovery:
+        if not self._discovery_addr or self.clock() < self._next_discovery:
             return
         self._next_discovery = self.clock() + self.cfg.discovery_interval
-        host, port = self.cfg.api_host.rsplit(":", 1)
-        target = "/cgi-bin/meshchat?action=meshchat_nodes&zone_name=" + quote(self.cfg.zone, safe="")
-        try:
-            result = await self._get(host, port, target)
-        except HttpClientError as e:
-            self._discovery_state(False, "discovery via %s failed: %s; keeping %d known nodes"
-                                  % (self.cfg.api_host, e, len(self.discovered)))
+        host, port = self._discovery_addr
+        paths = sorted(discovery.SYSINFO_PATHS, key=lambda p: p != self._sysinfo_path)
+        problems = []
+        for path in paths:
+            url = "http://%s:%s%s" % (host, port, path)
+            # Only a node that cannot be reached at all ends the round; any
+            # other bad answer (404, redirect, empty or non-JSON body, stall)
+            # moves on to the next path.
+            try:
+                result = await self._get(host, port, path)
+            except ConnectFailed as e:
+                return self._discovery_failed("%s: %s" % (url, e))
+            except HttpClientError as e:
+                problems.append("%s: %s" % (path, e))
+                continue
+            if result.status != 200:
+                location = result.header("Location")
+                problems.append("%s: HTTP %d%s" % (path, result.status, " to " + location if location else ""))
+                continue
+            try:
+                services = discovery.parse_services(result.body)
+            except discovery.SysinfoError as e:
+                problems.append("%s: %s" % (path, e))
+                continue
+            if self._sysinfo_path not in (None, path):
+                log.info("discovery: %s answers now, not %s", path, self._sysinfo_path)
+            self._sysinfo_path = path
+            self._discovery_state(True, "discovery via %s ok" % url)
+            self._use_services(services)
+            if services != self._saved_services:
+                self.state.store.set_meta(_SAVED_SERVICES, json.dumps(
+                    {"time": int(self.clock()), "url": url, "services": services}))
+                self._saved_services = services
             return
-        if result.status != 200:
-            self._discovery_state(False, "discovery via %s returned HTTP %d; keeping %d known nodes"
-                                  % (self.cfg.api_host, result.status, len(self.discovered)))
-            return
-        lines, peers = [], []
-        for line in protocol.split_lines(result.body):
-            m = _NODE_LINE.match(line)
-            if m:
-                lines.append(line.rstrip())
-                peers.append(Peer(m.group(1).decode("utf-8", "replace"), m.group(2).decode(), self.cfg.domain_suffix))
+        self._discovery_failed("http://%s:%s gave no services list: %s" % (host, port, "; ".join(problems)))
+
+    def _discovery_failed(self, reason):
+        self._discovery_state(False, "discovery failed (%s); keeping the last known peers (%s), retrying every %ds"
+                              % (reason, ", ".join(repr(p) for p in self.node_list()) or "none",
+                                 self.cfg.discovery_interval))
+
+    def _use_services(self, services, origin=""):
+        self.state.services = services
         before = {repr(p) for p in self.discovered}
-        self.discovered = peers
-        self.state.meshchat_nodes_lines = lines
-        self._discovery_state(True, "discovery via %s ok" % self.cfg.api_host)
-        after = {repr(p) for p in peers}
-        if before != after:
-            log.info("zone %r nodes: %s (syncing with: %s)", self.cfg.zone,
+        zone = self.cfg.zone.encode("utf-8")
+        self.discovered = [Peer(host, port, self.cfg.domain_suffix) for host, port in discovery.zone_nodes(services, zone)]
+        after = {repr(p) for p in self.discovered}
+        if before != after or origin:
+            log.info("zone %r nodes%s: %s (syncing with: %s)", self.cfg.zone, origin,
                      ", ".join(sorted(after)) or "none",
                      ", ".join(repr(p) for p in self.node_list()) or "none")
+
+    def _restore(self):
+        """Start from the last good node list, so a restart while the
+        discovery node is down does not leave the server without peers."""
+        raw = self.state.store.get_meta(_SAVED_SERVICES)
+        if not raw:
+            return
+        try:
+            saved = json.loads(raw)
+            services = [tuple(s) for s in saved["services"]]
+            if not all(len(s) == 3 and all(isinstance(v, str) for v in s) for s in services):
+                raise ValueError("malformed entry")
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(saved["time"]))
+        except (ValueError, KeyError, TypeError) as e:
+            log.warning("ignoring the saved zone node list: %s", e)
+            return
+        self._saved_services = services
+        self._use_services(services, " (saved from discovery at %s)" % when)
 
     def _discovery_state(self, ok, message):
         if ok != self._discovery_ok:

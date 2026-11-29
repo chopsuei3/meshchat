@@ -98,6 +98,14 @@ class Store:
     def close(self):
         self.db.close()
 
+    def get_meta(self, name):
+        row = self.db.execute("SELECT value FROM meta WHERE name = ?", (name,)).fetchone()
+        return row[0] if row else None
+
+    def set_meta(self, name, value):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO meta (name, value) VALUES (?, ?)", (name, value))
+
     # -- messages ---------------------------------------------------------
 
     def add_lines(self, lines, source, now):

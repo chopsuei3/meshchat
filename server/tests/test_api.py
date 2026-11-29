@@ -17,7 +17,7 @@ import time
 import unittest
 from urllib.parse import urlencode
 
-from meshchat_server import protocol
+from meshchat_server import discovery, protocol
 from meshchat_server.api import Api, State
 from meshchat_server.config import Config
 from meshchat_server.http import HttpServer, Response, http_get
@@ -223,11 +223,20 @@ class ApiTest(unittest.TestCase):
         self.assertIn(b"Content-Encoding: gzip\r\n", head)
         self.assertEqual(json.loads(gzip.decompress(body))[0]["message"], "hello")
 
-    def test_meshchat_nodes_proxies_discovery_for_own_zone(self):
-        self.state.meshchat_nodes_lines = [b"kn6skp-hap\t8080", b"kn6skp-relay\t8090"]
+    def test_meshchat_nodes_answers_any_zone_from_discovery(self):
+        def service(name, link):
+            return {"name": name, "ip": "10.54.0.1", "link": link, "protocol": "tcp"}
+        self.state.services = discovery.parse_services(json.dumps({"services": [
+            service("Marin Meshchat", "http://KN6SKP-HAP:8080/meshchat"),
+            service("Other Zone", "http://far-node:8080/meshchat"),
+            service("Marin Meshchat [chat]", "http://kn6skp-relay:8090/meshchat"),
+        ]}).encode())
+        # As upstream: host as written in the link, this host included.
         self.assertEqual(self.cgi(action="meshchat_nodes", zone_name="Marin Meshchat")[1],
-                         b"kn6skp-hap\t8080\nkn6skp-relay\t8090\n")
-        self.assertEqual(self.cgi(action="meshchat_nodes", zone_name="Other")[1], b"")
+                         b"KN6SKP-HAP\t8080\nkn6skp-relay\t8090\n")
+        self.assertEqual(self.cgi(action="meshchat_nodes", zone_name="Other Zone")[1], b"far-node\t8080\n")
+        self.assertEqual(self.cgi(action="meshchat_nodes", zone_name="Nobody")[1], b"")
+        self.assertEqual(self.cgi(action="meshchat_nodes")[1], b"")
 
     # -- web UI ---------------------------------------------------------------
 

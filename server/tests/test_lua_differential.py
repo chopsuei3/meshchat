@@ -12,6 +12,7 @@ The Lua code is loaded from src/ unmodified; only nixio/uci, file locking,
 os.time and text-mode file I/O are stubbed.
 """
 
+import json
 import os
 import random
 import re
@@ -23,7 +24,7 @@ try:
 except ImportError:  # pragma: no cover
     lua51 = None
 
-from meshchat_server import protocol
+from meshchat_server import discovery, protocol
 from meshchat_server.api import Api, State
 from meshchat_server.config import Config
 from meshchat_server.store import Store
@@ -307,6 +308,65 @@ class LuaDifferential(unittest.TestCase):
                 m = regex.match(line)
                 ours = (list(m.groups()) or [m.group(0)]) if m else []
                 self.assertEqual(ours, lua_caps, (pattern, line))
+
+    def test_zone_discovery(self):
+        """Upstream node_list() over an arednlink services file ("link|protocol|name"
+        lines) against discovery.zone_nodes() over the same services as sysinfo."""
+        self.L.execute(r'''
+            local SERVICES_DIR = "/var/run/arednlink/services"
+            local service_lines = {}
+            local stat, lines = nixio.fs.stat, io.lines
+            nixio.fs.stat = function(p) if p == SERVICES_DIR then return {} end return stat(p) end
+            nixio.fs.dir = function(p)
+                local done = false
+                return function() if done then return nil end done = true return "originator" end
+            end
+            io.lines = function(p)
+                if p ~= SERVICES_DIR .. "/originator" then return lines(p) end
+                local i = 0
+                return function() i = i + 1 return service_lines[i] end
+            end
+            node_name = function() return "not-in-any-list" end
+            function set_service_lines(t) service_lines = t end
+            function run_node_list(zone)
+                zone_name = function() return zone end
+                local out = {}
+                for _, n in ipairs(node_list()) do out[#out + 1] = n.node .. "\t" .. n.port .. "\t" .. n.platform end
+                return out
+            end
+        ''')
+        g = self.L.globals()
+        # Lua's str_escape() mangles "(" and ")" (it escapes "%" after them),
+        # so zones with parentheses are left out; everything else is fair game.
+        zones = ["Marin Meshchat", "MeshChat", "Test-Zone.1", "a+b*c?", "Zone [x]", "z$^", "100%", "Zöne"]
+        hosts = ["kn6skp-hap", "KN6SKP-HAP", "pi-node.local.mesh", "10.54.0.9", "a:1", "x"]
+        ports = ["8080", "8090"] * 3 + ["80", "", "8o"]
+        paths = ["/meshchat"] * 8 + ["/meshchat/", "/MeshChat", "/cgi-bin/meshchat", "/", "", "/meshchat?x"]
+        schemes = ["http://"] * 6 + ["https://", "HTTP://", ""]
+        protocols = ["tcp"] * 6 + ["udp", "TCP", ""]
+
+        def name(zone):
+            other = self.rng.choice(zones)
+            return self.rng.choice([zone, zone, zone + " [chat]", zone + " Test", zone + "Test", zone.lower(),
+                                    zone + "\t", " " + zone, other, other + " [chat]", "", "a|b"])
+
+        for _ in range(60):
+            services = []
+            for _ in range(self.rng.randrange(1, 25)):
+                port = self.rng.choice(ports)
+                link = (self.rng.choice(schemes) + self.rng.choice(hosts) + (":" + port if port else "")
+                        + self.rng.choice(paths))
+                services.append({"name": name(self.rng.choice(zones)), "ip": "10.0.0.1", "link": link,
+                                 "protocol": self.rng.choice(protocols)})
+            g.set_service_lines(self.L.table_from(
+                [("%s|%s|%s" % (s["link"], s["protocol"], s["name"])).encode("utf-8") for s in services]))
+            parsed = discovery.parse_services(json.dumps({"services": services}).encode())
+            for zone in zones:
+                zone_bytes = zone.encode("utf-8")
+                lua = [line.decode("utf-8") for line in g.run_node_list(zone_bytes).values()]
+                ours = ["%s\t%s\t%s" % (host.lower(), port, protocol.platform_for_port(port))
+                        for host, port in discovery.zone_nodes(parsed, zone_bytes)]
+                self.assertEqual(ours, lua, (zone, services))
 
     def test_tonumber(self):
         values = [b"1795900000", b"0x10", b"1e3", b"1.5", b"12.", b".5", b"+5", b"-5", b" 7 ", b"12abc", b"abc",

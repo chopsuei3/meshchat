@@ -69,7 +69,7 @@ class Config:
 
     db_path: str = "/var/lib/meshchat-server/meshchat.db"
 
-    api_host: str = ""
+    discovery_host: str = ""  # AREDN node answering sysinfo.json, host[:port]
     discovery_interval: int = 60
     extra_nodes: List[Tuple[str, str]] = field(default_factory=list)
     domain_suffix: str = ".local.mesh"
@@ -123,7 +123,10 @@ def load_config(path):
 
     cfg.db_path = get("storage", "db_path", cfg.db_path) or cfg.db_path
 
-    cfg.api_host = get("sync", "api_host", cfg.api_host)
+    if get("sync", "api_host") is not None:
+        raise ConfigError("[sync] api_host is no longer used: discovery reads the node's own "
+                          "sysinfo.json now. Replace it with discovery_host = <node name> (port 80)")
+    cfg.discovery_host = get("sync", "discovery_host", cfg.discovery_host)
     cfg.discovery_interval = number("sync", "discovery_interval", cfg.discovery_interval)
     cfg.extra_nodes = _parse_nodes(get("sync", "extra_nodes", ""))
     cfg.domain_suffix = get("sync", "domain_suffix", cfg.domain_suffix)
@@ -146,9 +149,18 @@ def load_config(path):
         raise ConfigError("[http] port out of range")
     if cfg.window_size < 1:
         raise ConfigError("[sync] window_size must be at least 1")
-    if cfg.api_host:
-        _split_host_port(cfg.api_host)
+    if cfg.discovery_host:
+        discovery_address(cfg.discovery_host)
     return cfg
+
+
+def discovery_address(value):
+    """(host, port) of discovery_host; the node's web server is on port 80."""
+    if ":" in value:
+        return _split_host_port(value)
+    if not value or not _NO_SPACE.match(value):
+        raise ConfigError("[sync] discovery_host must be host or host:port, got %r" % value)
+    return value, "80"
 
 
 def _parse_nodes(raw):

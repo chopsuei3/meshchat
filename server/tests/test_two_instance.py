@@ -5,7 +5,9 @@
 # GPLv3 with the AREDN Additional Terms; full notice in meshchat_server/__init__.py.
 
 """Two server processes on different ports, discovering each other through a
-stub meshchat_nodes list, must converge to the same window and version.
+stub AREDN sysinfo.json service list, must converge to the same window and
+version. A single process whose discovery finds no peers, or cannot reach the
+discovery node at all, must run normally on its own.
 
 Each instance gets its own loopback address so it can drop itself from the
 list by name, as it would by mesh name in the field: A is "127.0.0.1", B is
@@ -24,7 +26,7 @@ import tempfile
 import threading
 import time
 import unittest
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import urlencode
 
 from meshchat_server import protocol
 from meshchat_server.store import Store
@@ -32,6 +34,15 @@ from meshchat_server.store import Store
 SERVER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZONE = "Test Zone"
 POLL = 1
+SYSINFO = "/cgi-bin/sysinfo.json?services=1"  # the legacy path: every round also tests the fallback
+
+
+def service(name, link, ip="127.0.0.1"):
+    return {"name": name, "ip": ip, "link": link, "protocol": "tcp"}
+
+
+def sysinfo_body(*services):
+    return json.dumps({"node": "stub-node", "services": list(services)}).encode()
 
 
 def free_port(ip):
@@ -65,7 +76,7 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
 
 
 class Instance:
-    def __init__(self, name, ip, workdir, api_host):
+    def __init__(self, name, ip, workdir, discovery_host):
         self.name = name
         self.ip = ip
         self.port = free_port(ip)
@@ -76,8 +87,8 @@ class Instance:
             f.write("[meshchat]\nzone = %s\nnode = %s\nlog_level = DEBUG\n"
                     "[http]\nbind = %s\nport = %d\n"
                     "[storage]\ndb_path = %s\n"
-                    "[sync]\napi_host = %s\ndiscovery_interval = %d\npoll_interval = %d\ndomain_suffix =\n"
-                    % (ZONE, ip, ip, self.port, self.db, api_host, POLL, POLL))
+                    "[sync]\ndiscovery_host = %s\ndiscovery_interval = %d\npoll_interval = %d\ndomain_suffix =\n"
+                    % (ZONE, ip, ip, self.port, self.db, discovery_host, POLL, POLL))
         self.proc = None
 
     def seed(self, lines):
@@ -155,16 +166,20 @@ class TwoInstances(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.not_meshchat = Stub("127.0.0.3", lambda path: (404, b"Not Found\n"))
         self.discovery = Stub("127.0.0.1", self.discovery_answer)
-        api_host = "127.0.0.1:%d" % self.discovery.server_address[1]
-        self.a = Instance("a", "127.0.0.1", self.dir.name, api_host)
-        self.b = Instance("b", "127.0.0.2", self.dir.name, api_host)
+        discovery_host = "127.0.0.1:%d" % self.discovery.server_address[1]
+        self.a = Instance("a", "127.0.0.1", self.dir.name, discovery_host)
+        self.b = Instance("b", "127.0.0.2", self.dir.name, discovery_host)
 
     def discovery_answer(self, path):
-        query = parse_qs(urlparse(path).query)
-        if query.get("action") != ["meshchat_nodes"] or query.get("zone_name") != [ZONE]:
-            return 200, b""
-        return 200, ("127.0.0.1\t%d\n127.0.0.2\t%d\n127.0.0.3\t%d\n"
-                     % (self.a.port, self.b.port, self.not_meshchat.server_address[1])).encode()
+        if path != SYSINFO:
+            return 404, b"Not Found\n"
+        return 200, sysinfo_body(
+            service(ZONE, "http://127.0.0.1:%d/meshchat" % self.a.port),
+            service(ZONE + " [chat]", "http://127.0.0.2:%d/meshchat" % self.b.port, "127.0.0.2"),
+            service(ZONE, "http://127.0.0.3:%d/meshchat" % self.not_meshchat.server_address[1], "127.0.0.3"),
+            # Never contacted: another zone, and a non-MeshChat link.
+            service("Other Zone", "http://127.0.0.4:9/meshchat", "127.0.0.4"),
+            service(ZONE, "http://127.0.0.5:9/", "127.0.0.5"))
 
     def tearDown(self):
         for inst in (self.a, self.b):
@@ -242,7 +257,69 @@ class TwoInstances(unittest.TestCase):
         status = {s["node"] for s in json.loads(self.a.get(action="sync_status")[2])}
         self.assertEqual(status, {"127.0.0.2"})
         nodes = self.a.get(action="meshchat_nodes", zone_name=ZONE)[2]
-        self.assertEqual(len(protocol.split_lines(nodes)), 3)
+        self.assertEqual(protocol.split_lines(nodes), [b"127.0.0.1\t%d" % self.a.port, b"127.0.0.2\t%d" % self.b.port,
+                                                       b"127.0.0.3\t%d" % self.not_meshchat.server_address[1]])
+        for inst in (self.a, self.b):
+            self.assertIn("discovery via http://127.0.0.1:%d%s ok" % (self.discovery.server_address[1], SYSINFO),
+                          inst.read_log())
+            self.assertNotIn("127.0.0.4", inst.read_log())
+            self.assertNotIn("127.0.0.5", inst.read_log())
+
+
+class StandAlone(unittest.TestCase):
+    """With discovery finding no peers, or its node unreachable, one server
+    runs normally on its own: UI, posting, the raw window and its version."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.discovery = Stub("127.0.0.1", self.discovery_answer)
+        self.inst = None
+
+    def discovery_answer(self, path):
+        if path != SYSINFO:
+            return 404, b"Not Found\n"
+        # Only this server itself and another zone: nobody to sync with.
+        return 200, sysinfo_body(service(ZONE, "http://127.0.0.1:%d/meshchat" % self.inst.port),
+                                 service("Other Zone", "http://127.0.0.4:9/meshchat", "127.0.0.4"))
+
+    def tearDown(self):
+        if self.inst:
+            self.inst.stop()
+        self.discovery.shutdown()
+        self.discovery.server_close()
+        self.dir.cleanup()
+
+    def run_alone(self, discovery_host):
+        self.inst = inst = Instance("solo", "127.0.0.1", self.dir.name, discovery_host)
+        inst.start()
+        status, _, page = inst.request("GET", "/meshchat")
+        self.assertEqual(status, 200)
+        self.assertIn(b"<html", page.lower())
+        inst.send("on my own", "50100001", "SOLO")
+        time.sleep(3 * POLL + 1)  # several discovery and sync cycles
+        self.assertIsNone(inst.proc.poll(), inst.read_log())
+        md5, body = inst.raw()
+        self.assertEqual(md5, hashlib.md5(body).hexdigest())
+        lines = protocol.split_lines(body)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith(b"\ton my own\tSOLO\t127.0.0.1\tpi\t"), lines[0])
+        self.assertEqual(inst.version(), str(protocol.messages_version(lines)))
+        self.assertEqual(json.loads(inst.get(action="sync_status")[2]), [])
+        log = inst.read_log()
+        self.assertNotIn("Traceback", log)
+        return log
+
+    def test_no_peers(self):
+        log = self.run_alone("127.0.0.1:%d" % self.discovery.server_address[1])
+        self.assertIn("(syncing with: none)", log)
+        self.assertGreaterEqual(len(self.discovery.hits), 3)
+        self.assertNotIn("discovery failed", log)
+
+    def test_discovery_node_unreachable(self):
+        log = self.run_alone("127.0.0.1:%d" % free_port("127.0.0.1"))  # nothing listens there
+        self.assertIn("discovery failed", log)
+        self.assertIn("keeping the last known peers (none)", log)
+        self.assertEqual(self.discovery.hits, [])
 
 
 if __name__ == "__main__":
