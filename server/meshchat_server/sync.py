@@ -106,7 +106,9 @@ class Syncer:
         peers, seen = [], set()
         extras = [Peer(host, port, "") for host, port in self.cfg.extra_nodes]
         for peer in self.discovered + extras:
-            key = (peer.name, peer.port)
+            # "kn6skp-hap" from discovery and "kn6skp-hap.local.mesh" from
+            # extra_nodes are the same peer; poll it once.
+            key = (base_name(peer.name), peer.port)
             if key not in seen and base_name(peer.name) != self._self_name:
                 seen.add(key)
                 peers.append(peer)
