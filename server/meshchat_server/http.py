@@ -72,6 +72,7 @@ MAX_HEADERS = 100
 FIRST_REQUEST_TIMEOUT = 30
 KEEPALIVE_TIMEOUT = 15
 MAX_REQUESTS_PER_CONNECTION = 200
+SHUTDOWN_GRACE = 5
 
 
 class Request:
@@ -125,6 +126,9 @@ class HttpServer:
         self.max_connections = max_connections
         self._slots = None
         self._server = None
+        self._closing = False
+        self._connections = set()  # tasks serving a client connection
+        self._idle = set()  # of those, the ones waiting for the next request
 
     async def start(self):
         # Created here so it belongs to the running loop (Python 3.8/3.9 bind at creation).
@@ -137,28 +141,58 @@ class HttpServer:
         return self._server.sockets if self._server else []
 
     async def close(self):
-        if self._server:
-            self._server.close()
-            await self._server.wait_closed()
+        """Stop listening, drop idle keep-alive connections and let a request
+        in progress finish with "Connection: close".
+
+        From Python 3.12.1, Server.wait_closed() waits for every client
+        connection, and a browser polling the UI keeps its connection busy,
+        so without this a SIGTERM would wait for systemd's kill timeout.
+        """
+        if not self._server:
+            return
+        self._closing = True
+        self._server.close()
+        for task in list(self._idle):
+            task.cancel()
+        if self._connections:
+            _, pending = await asyncio.wait(list(self._connections), timeout=SHUTDOWN_GRACE)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=1)
+        try:
+            await asyncio.wait_for(self._server.wait_closed(), SHUTDOWN_GRACE)
+        except asyncio.TimeoutError:
+            log.warning("client connections still open after %d s; stopping anyway", SHUTDOWN_GRACE)
 
     async def _connection(self, reader, writer):
         peer = writer.get_extra_info("peername")
-        if self._slots.locked():
+        if self._closing or self._slots.locked():
             writer.close()
             return
+        task = asyncio.current_task()
+        self._connections.add(task)
         async with self._slots:
             try:
                 await self._serve(reader, writer, peer)
             except (ConnectionError, asyncio.IncompleteReadError):
                 pass
+            except asyncio.CancelledError:
+                pass  # dropped by close()
             except Exception:
                 log.exception("connection from %s failed", peer)
             finally:
+                self._connections.discard(task)
+                self._idle.discard(task)
                 writer.close()
 
     async def _serve(self, reader, writer, peer):
+        task = asyncio.current_task()
         for count in range(MAX_REQUESTS_PER_CONNECTION):
+            if self._closing:
+                return
             timeout = FIRST_REQUEST_TIMEOUT if count == 0 else KEEPALIVE_TIMEOUT
+            self._idle.add(task)
             try:
                 request = await asyncio.wait_for(self._read_request(reader, writer, peer), timeout)
             except asyncio.TimeoutError:
@@ -167,6 +201,8 @@ class HttpServer:
                 await self._write(writer, None, Response(e.status, [("Content-type", "text/plain")],
                                                          REASONS.get(e.status, "").encode() + b"\n"), False)
                 return
+            finally:
+                self._idle.discard(task)
             if request is None:
                 return
             try:
@@ -174,7 +210,8 @@ class HttpServer:
             except Exception:
                 log.exception("handler failed for %s %s", request.method, request.target)
                 response = Response(500, [("Content-type", "text/plain")], b"internal error\n", close=True)
-            keep = request.keep_alive and not response.close and not request.body_too_large
+            keep = (request.keep_alive and not response.close and not request.body_too_large
+                    and not self._closing)
             await self._write(writer, request, response, keep)
             if not keep:
                 return

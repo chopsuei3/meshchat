@@ -17,6 +17,8 @@ Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 SyslogIdentifier=meshchat-server
 Restart=on-failure
 RestartSec=5
+# Shutdown takes at most ~6 s; SQLite's WAL survives a kill after that.
+TimeoutStopSec=15
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

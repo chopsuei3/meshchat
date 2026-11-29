@@ -20,7 +20,7 @@ from urllib.parse import urlencode
 from meshchat_server import protocol
 from meshchat_server.api import Api, State
 from meshchat_server.config import Config
-from meshchat_server.http import HttpServer, http_get
+from meshchat_server.http import HttpServer, Response, http_get
 from meshchat_server.store import Store
 
 # What meshchatsync does with curl -sD - output (Lua pattern, case-sensitive).
@@ -262,6 +262,84 @@ class ApiTest(unittest.TestCase):
             http_get("127.0.0.1", self.port, "/cgi-bin/meshchat?action=messages_raw"))
         self.assertEqual(result.status, 200)
         self.assertEqual(result.header("Content-MD5"), hashlib.md5(result.body).hexdigest())
+
+
+class Shutdown(unittest.TestCase):
+    """close() must not wait on keep-alive clients (Python 3.12.1+ wait_closed)."""
+
+    def setUp(self):
+        self.loop = asyncio.new_event_loop()
+
+    def tearDown(self):
+        self.loop.close()
+
+    def run_async(self, coro):
+        return self.loop.run_until_complete(asyncio.wait_for(coro, 20))
+
+    @staticmethod
+    async def start(handler):
+        server = HttpServer(handler, "127.0.0.1", 0)
+        await server.start()
+        return server, server.sockets[0].getsockname()[1]
+
+    @staticmethod
+    async def read_response(reader):
+        head = await reader.readuntil(b"\r\n\r\n")
+        length = int(re.search(rb"Content-Length: (\d+)", head).group(1))
+        return head, await reader.readexactly(length)
+
+    def test_close_drops_idle_keepalive_connection(self):
+        async def handler(request):
+            return Response(200, [("Content-type", "text/plain")], b"ok\n")
+
+        async def go():
+            server, port = await self.start(handler)
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            for _ in range(3):  # a polling client, caught between polls
+                writer.write(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                head, _ = await self.read_response(reader)
+                self.assertIn(b"Connection: keep-alive", head)
+            start = time.monotonic()
+            await server.close()
+            elapsed = time.monotonic() - start
+            eof = await asyncio.wait_for(reader.read(), 2)
+            writer.close()
+            with self.assertRaises(OSError):
+                await asyncio.open_connection("127.0.0.1", port)
+            return elapsed, eof
+
+        elapsed, eof = self.run_async(go())
+        self.assertLess(elapsed, 1)
+        self.assertEqual(eof, b"")
+
+    def test_close_lets_request_in_progress_finish(self):
+        async def go():
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def handler(request):
+                started.set()
+                await release.wait()
+                return Response(200, [("Content-type", "text/plain")], b"done\n")
+
+            server, port = await self.start(handler)
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            await started.wait()
+            closing = asyncio.ensure_future(server.close())
+            await asyncio.sleep(0.2)
+            waited = not closing.done()
+            release.set()
+            head, body = await self.read_response(reader)
+            await asyncio.wait_for(closing, 3)
+            eof = await asyncio.wait_for(reader.read(), 2)
+            writer.close()
+            return waited, head, body, eof
+
+        waited, head, body, eof = self.run_async(go())
+        self.assertTrue(waited)
+        self.assertIn(b"Connection: close", head)
+        self.assertEqual(body, b"done\n")
+        self.assertEqual(eof, b"")
 
 
 class ClientParsing(unittest.TestCase):
