@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<!-- MeshChat UI for meshchat-server. MODIFIED VERSION OF MESHCHAT: derived from
+     MeshChat by Tim Wilkinson (KN6PLV) and Trevor Paskett (K7FPV). Part of AREDN.
+     GPLv3 with the AREDN Additional Terms; see meshchat_server/__init__.py. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff">
+<title>MeshChat</title>
+<script src="/meshchat/theme.js"></script>
+<link rel="stylesheet" href="/meshchat/app.css">
+<link rel="manifest" href="/meshchat/manifest.webmanifest">
+<link rel="icon" href="/meshchat/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/meshchat/icon-192.png">
+<script type="module" src="/meshchat/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#messages">Skip to messages</a>
+<div id="announce" class="sr-only" aria-live="polite"></div>
+
+<section id="signin" class="signin" hidden>
+  <form id="signin-form" class="signin-card" novalidate>
+    <img src="/meshchat/icon.svg" alt="" width="56" height="56">
+    <h1>MeshChat</h1>
+    <p class="signin-where" id="signin-where">Loading…</p>
+    <label for="signin-call">Your call sign</label>
+    <input id="signin-call" name="call" autocomplete="username" autocapitalize="characters" spellcheck="false"
+           maxlength="32" required pattern="[A-Za-z0-9/_.\-]{1,32}" aria-describedby="signin-help signin-error">
+    <p id="signin-help" class="help">Letters, digits and / _ . - only. Stations in the zone see you as active while this page is open.</p>
+    <p id="signin-error" class="error" role="alert"></p>
+    <button type="submit" class="primary">Sign in</button>
+  </form>
+</section>
+
+<div id="app" class="app" hidden>
+  <header class="topbar">
+    <button class="icon-btn only-narrow" id="open-nav" aria-label="Channels" aria-controls="nav" aria-expanded="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+    </button>
+    <div class="brand">
+      <img src="/meshchat/icon.svg" alt="" width="28" height="28">
+      <div class="brand-text">
+        <span class="brand-name">MeshChat</span>
+        <span class="brand-sub"><span id="zone-name"></span><span class="sep" aria-hidden="true"> · </span><span id="node-name"></span></span>
+      </div>
+    </div>
+    <div class="top-status">
+      <a id="sync-pill" class="pill" href="#status" title="Peer sync status"></a>
+      <span id="conn" class="conn" role="status"><span class="dot" aria-hidden="true"></span><span id="conn-text">Connecting</span></span>
+      <span id="updated" class="updated hide-narrow"></span>
+    </div>
+    <button class="icon-btn" id="open-users" aria-label="Active users" aria-controls="users" aria-expanded="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 19v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6M21 19v-1a4 4 0 0 0-3-3.9M16 4.1a3 3 0 0 1 0 5.8"/></svg>
+      <span id="users-badge" class="badge-dot"></span>
+    </button>
+    <button class="icon-btn" id="open-settings" aria-label="Settings" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+    </button>
+  </header>
+
+  <nav id="nav" class="nav" aria-label="Channels">
+    <div class="nav-head">
+      <span class="me"><span class="me-label">Signed in as</span> <strong id="me-call"></strong></span>
+    </div>
+    <ul id="channel-list" class="channel-list"></ul>
+    <div class="nav-foot">
+      <a href="#status" class="nav-link" id="status-link">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3 8 4-16 3 8h4"/></svg> Sync status
+      </a>
+      <p class="version" id="version"></p>
+    </div>
+  </nav>
+
+  <main id="main" class="main">
+    <div class="toolbar">
+      <h2 id="view-title" class="view-title">Everything</h2>
+      <form id="search-form" class="search" role="search">
+        <label for="search" class="sr-only">Search all messages</label>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14Z"/></svg>
+        <input id="search" type="search" placeholder="Search text, call sign, node or date" autocomplete="off" maxlength="200">
+      </form>
+    </div>
+    <div id="search-bar" class="search-bar" hidden>
+      <span id="search-summary"></span>
+      <button type="button" class="link-btn" id="search-clear">Clear search</button>
+    </div>
+    <div id="messages" class="messages" tabindex="-1" aria-label="Messages" role="log"></div>
+    <button id="jump" class="jump" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg> <span id="jump-text">New messages</span>
+    </button>
+    <form id="composer" class="composer" autocomplete="off">
+      <div class="composer-row">
+        <label for="send-channel" class="sr-only">Send to channel</label>
+        <select id="send-channel" class="channel-select"></select>
+        <label for="new-channel" class="sr-only">New channel name</label>
+        <input id="new-channel" class="new-channel" placeholder="New channel name" maxlength="32" hidden>
+        <span id="count" class="count" aria-live="off"></span>
+      </div>
+      <div class="composer-input">
+        <label for="message" class="sr-only">Message</label>
+        <textarea id="message" rows="1" placeholder="Message" aria-describedby="compose-help compose-error"></textarea>
+        <button type="submit" id="send" class="send" aria-label="Send">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6"/></svg>
+        </button>
+      </div>
+      <p id="compose-help" class="sr-only">Enter sends. Shift and Enter starts a new line.</p>
+      <p id="compose-error" class="error" role="alert"></p>
+    </form>
+  </main>
+
+  <section id="status" class="status-view" hidden aria-labelledby="status-title">
+    <div class="status-head">
+      <h2 id="status-title">Sync status</h2>
+      <a href="#" class="link-btn" id="status-close">Back to chat</a>
+    </div>
+    <div id="status-cards" class="cards"></div>
+    <h3>Peers</h3>
+    <div class="table-wrap"><table class="table" id="peer-table"></table></div>
+    <h3>Synced with <span id="sync-count" class="muted"></span></h3>
+    <div class="table-wrap"><table class="table" id="sync-table"></table></div>
+    <h3>Server log</h3>
+    <ol id="event-log" class="event-log"></ol>
+  </section>
+
+  <aside id="users" class="users" aria-label="Active users">
+    <h2 class="users-title">Active <span id="users-count" class="count-pill">0</span></h2>
+    <ul id="user-list" class="user-list"></ul>
+    <p class="help">Seen in the last 4 minutes; dimmed after 2.</p>
+  </aside>
+  <div id="scrim" class="scrim" hidden></div>
+</div>
+
+<dialog id="settings" class="dialog" aria-labelledby="settings-title">
+  <form method="dialog" class="dialog-body">
+    <div class="dialog-head">
+      <h2 id="settings-title">Settings</h2>
+      <button class="icon-btn" value="close" aria-label="Close">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <fieldset>
+      <legend>Theme</legend>
+      <div class="segmented">
+        <label><input type="radio" name="theme" value="system"><span>System</span></label>
+        <label><input type="radio" name="theme" value="light"><span>Light</span></label>
+        <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Times</legend>
+      <div class="segmented">
+        <label><input type="radio" name="clock" value="local"><span>Local</span></label>
+        <label><input type="radio" name="clock" value="utc"><span>UTC</span></label>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Alerts</legend>
+      <label class="check"><input type="checkbox" id="sound"> Sound for new messages</label>
+      <div class="segmented" id="notify-group">
+        <label><input type="radio" name="notify" value="all"><span>All</span></label>
+        <label><input type="radio" name="notify" value="mentions"><span>Mentions</span></label>
+        <label><input type="radio" name="notify" value="off"><span>Off</span></label>
+      </div>
+      <p class="help" id="notify-help">Browser notifications.</p>
+    </fieldset>
+    <fieldset>
+      <legend>Export log</legend>
+      <div class="export-grid">
+        <label>Channel <select id="export-channel"></select></label>
+        <label>From (UTC) <input type="date" id="export-from"></label>
+        <label>To (UTC) <input type="date" id="export-to"></label>
+        <label>Format <select id="export-format"><option value="csv">CSV</option><option value="txt">Text</option></select></label>
+      </div>
+      <a id="export-link" class="button" href="/api/export">Download</a>
+      <p class="help">Times in the export are UTC.</p>
+    </fieldset>
+    <div class="dialog-foot">
+      <button type="button" id="sign-out" class="danger-btn">Sign out</button>
+      <p class="version" id="about"></p>
+    </div>
+  </form>
+</dialog>
+<noscript><p class="noscript">MeshChat needs JavaScript.</p></noscript>
+</body>
+</html>

@@ -42,16 +42,25 @@
 Message lines are stored byte-for-byte as they arrived, so the sync window
 can be re-served exactly. Only lines that sort_and_trim_db() would keep are
 stored; everything else would be dropped by every stock node on its next trim.
+
+Schema 2 adds, per line, the fields the stock UI's pattern extracts (body is
+the unescaped message text, NULL when that pattern rejects the line, which
+then syncs but is never shown), and a full-text index over them for search
+(FTS5 with the trigram tokenizer for substring matches, else word tokens,
+else plain LIKE when this SQLite has no FTS5).
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 
 from . import protocol
 
-SCHEMA_VERSION = 1
+log = logging.getLogger("meshchat.store")
+
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -78,8 +87,36 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 """
 
+# Schema 2: display fields of each line, as the stock UI's pattern sees them.
+_UI_COLUMNS = (("body", "TEXT"), ("call_sign", "TEXT"), ("node", "TEXT"), ("platform", "TEXT"),
+               ("channel", "TEXT"))
+_UI_INDEXES = """
+CREATE INDEX IF NOT EXISTS messages_ui ON messages (epoch, seq) WHERE body IS NOT NULL;
+CREATE INDEX IF NOT EXISTS messages_ui_channel ON messages (channel, epoch, seq) WHERE body IS NOT NULL;
+"""
+_FTS_COLUMNS = "body, call_sign, node, channel"
+_FTS_TRIGGERS = """
+CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts (rowid, {cols}) VALUES (new.seq, new.body, new.call_sign, new.node, new.channel);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts (messages_fts, rowid, {cols})
+        VALUES ('delete', old.seq, old.body, old.call_sign, old.node, old.channel);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE ON messages BEGIN
+    INSERT INTO messages_fts (messages_fts, rowid, {cols})
+        VALUES ('delete', old.seq, old.body, old.call_sign, old.node, old.channel);
+    INSERT INTO messages_fts (rowid, {cols}) VALUES (new.seq, new.body, new.call_sign, new.node, new.channel);
+END;
+""".format(cols=_FTS_COLUMNS)
+_UI_SELECT = "SELECT m.seq, m.id, m.epoch, m.call_sign, m.node, m.platform, m.channel, m.body FROM messages m"
+_UI_FIELDS = ("seq", "id", "epoch", "call_sign", "node", "platform", "channel", "text")
+_LIKE_COLUMNS = ("body", "call_sign", "node", "channel")
+
 
 class Store:
+    FTS_TOKENIZERS = ("trigram", "unicode61")  # tried in order when the index is first made
+
     def __init__(self, path):
         directory = os.path.dirname(os.path.abspath(path))
         if directory:
@@ -90,10 +127,53 @@ class Store:
         self.db.execute("PRAGMA busy_timeout=5000")
         with self.db:
             self.db.executescript(_SCHEMA)
-            self.db.execute(
-                "INSERT OR IGNORE INTO meta (name, value) VALUES ('schema_version', ?)",
-                (str(SCHEMA_VERSION),),
-            )
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(messages)")}
+            missing = [(name, kind) for name, kind in _UI_COLUMNS if name not in columns]
+            for name, kind in missing:
+                self.db.execute("ALTER TABLE messages ADD COLUMN %s %s" % (name, kind))
+            if missing:
+                self._backfill_ui_columns()
+            self.db.executescript(_UI_INDEXES)
+            self.db.execute("INSERT OR REPLACE INTO meta (name, value) VALUES ('schema_version', ?)",
+                            (str(SCHEMA_VERSION),))
+        self.fts = self._setup_fts()
+
+    def _backfill_ui_columns(self):
+        rows = self.db.execute("SELECT seq, raw FROM messages").fetchall()
+        self.db.executemany("UPDATE messages SET body = ?, call_sign = ?, node = ?, platform = ?, channel = ?"
+                            " WHERE seq = ?", [_ui_values(bytes(raw)) + (seq,) for seq, raw in rows])
+        if rows:
+            log.info("schema 2: display fields filled in for %d stored messages", len(rows))
+
+    def _setup_fts(self):
+        """The full-text mode in use: "trigram", "unicode61" or None (LIKE)."""
+        row = self.db.execute("SELECT sql FROM sqlite_master WHERE name = 'messages_fts'").fetchone()
+        if row:
+            try:
+                self.db.execute("SELECT rowid FROM messages_fts LIMIT 0")
+                return "trigram" if "trigram" in row[0] else "unicode61"
+            except sqlite3.OperationalError:
+                # Made by an SQLite with FTS5 and opened by one without: drop
+                # the triggers so inserts keep working; search uses LIKE.
+                with self.db:
+                    for name in ("insert", "delete", "update"):
+                        self.db.execute("DROP TRIGGER IF EXISTS messages_fts_%s" % name)
+                log.warning("this SQLite has no FTS5; search falls back to LIKE")
+                return None
+        for tokenizer in self.FTS_TOKENIZERS:
+            try:
+                self.db.execute("BEGIN")
+                self.db.execute("CREATE VIRTUAL TABLE messages_fts USING fts5(%s, content='messages',"
+                                " content_rowid='seq', tokenize='%s')" % (_FTS_COLUMNS, tokenizer))
+                for statement in _FTS_TRIGGERS.split("END;")[:-1]:
+                    self.db.execute(statement + "END;")
+                self.db.execute("INSERT INTO messages_fts (messages_fts) VALUES ('rebuild')")
+                self.db.execute("COMMIT")
+                return tokenizer
+            except sqlite3.OperationalError:
+                self.db.execute("ROLLBACK")
+        log.warning("this SQLite has no FTS5; search falls back to LIKE")
+        return None
 
     def close(self):
         self.db.close()
@@ -132,9 +212,10 @@ class Store:
                 if not epoch < valid_time:
                     continue
                 cur = self.db.execute(
-                    "INSERT OR IGNORE INTO messages (id, idnum, epoch, raw, received, source)"
-                    " VALUES (?, ?, ?, ?, ?, ?)",
-                    (token.decode("ascii"), protocol.lua_hex(token), epoch, line, int(now), source),
+                    "INSERT OR IGNORE INTO messages (id, idnum, epoch, raw, received, source,"
+                    " body, call_sign, node, platform, channel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (token.decode("ascii"), protocol.lua_hex(token), epoch, line, int(now), source)
+                    + _ui_values(line),
                 )
                 if cur.rowcount:
                     inserted.append(line)
@@ -156,6 +237,81 @@ class Store:
 
     def message_count(self):
         return self.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+
+    # -- history for the UI -------------------------------------------------
+    # Rows come back as dicts of _UI_FIELDS; "text" is the unescaped message.
+    # Pages are newest first and continue with ``before`` = (epoch, seq) of
+    # the oldest row so far.
+
+    def latest_seq(self):
+        return self.db.execute("SELECT COALESCE(MAX(seq), 0) FROM messages").fetchone()[0]
+
+    def ui_count(self):
+        return self.db.execute("SELECT COUNT(*) FROM messages WHERE body IS NOT NULL").fetchone()[0]
+
+    def ui_page(self, channel=None, before=None, limit=100):
+        where, args = _ui_filters(channel, before)
+        return self._ui_rows(where, args, "m.epoch DESC, m.seq DESC", limit)
+
+    def ui_after(self, seq, limit=500):
+        """Displayable rows inserted after ``seq``, in arrival order."""
+        return self._ui_rows(["m.body IS NOT NULL", "m.seq > ?"], [seq], "m.seq", limit)
+
+    def ui_by_id(self, msg_id):
+        rows = self._ui_rows(["m.body IS NOT NULL", "m.id = ?"], [msg_id], "m.seq", 1)
+        return rows[0] if rows else None
+
+    def search(self, terms, ranges=(), channel=None, before=None, limit=100):
+        """Rows containing every term (in body, call sign, node or channel,
+        case-insensitively) and, if any ranges are given, with an epoch in
+        one of the [start, end) ranges."""
+        where, args = _ui_filters(channel, before)
+        fts = []
+        for term in terms:
+            if self.fts == "trigram" and len(term) >= 3:
+                fts.append('"%s"' % term.replace('"', '""'))
+            elif self.fts == "unicode61" and any(c.isalnum() for c in term):
+                fts.append('"%s" *' % term.replace('"', '""'))
+            else:
+                pattern = "%" + _like_escape(term) + "%"
+                where.append("(%s)" % " OR ".join("m.%s LIKE ? ESCAPE '!'" % c for c in _LIKE_COLUMNS))
+                args += [pattern] * len(_LIKE_COLUMNS)
+        if fts:
+            where.append("m.seq IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)")
+            args.append(" AND ".join(fts))
+        if ranges:
+            where.append("(%s)" % " OR ".join("(m.epoch >= ? AND m.epoch < ?)" for _ in ranges))
+            for start, end in ranges:
+                args += [start, end]
+        return self._ui_rows(where, args, "m.epoch DESC, m.seq DESC", limit)
+
+    def channel_counts(self):
+        """{channel: (messages, newest seq)} over everything displayable."""
+        rows = self.db.execute("SELECT channel, COUNT(*), MAX(seq) FROM messages WHERE body IS NOT NULL"
+                               " GROUP BY channel").fetchall()
+        return {channel: (count, last) for channel, count, last in rows}
+
+    def count_after(self, seq, channel=None):
+        sql = "SELECT COUNT(*) FROM messages WHERE body IS NOT NULL AND seq > ?"
+        args = [seq]
+        if channel is not None:
+            sql += " AND channel = ?"
+            args.append(channel)
+        return self.db.execute(sql, args).fetchone()[0]
+
+    def export_rows(self, channel=None, start=None, end=None, limit=100000):
+        where, args = _ui_filters(channel, None)
+        if start is not None:
+            where.append("m.epoch >= ?")
+            args.append(start)
+        if end is not None:
+            where.append("m.epoch < ?")
+            args.append(end)
+        return self._ui_rows(where, args, "m.epoch, m.seq", limit)
+
+    def _ui_rows(self, where, args, order, limit):
+        sql = "%s WHERE %s ORDER BY %s LIMIT ?" % (_UI_SELECT, " AND ".join(where), order)
+        return [dict(zip(_UI_FIELDS, row)) for row in self.db.execute(sql, list(args) + [limit])]
 
     # -- users ------------------------------------------------------------
 
@@ -187,3 +343,27 @@ class Store:
             with self.db:
                 self.db.executemany("INSERT OR REPLACE INTO remote_users (key, value) VALUES (?, ?)", changed)
         return len(changed)
+
+
+def _ui_values(line):
+    """(body, call_sign, node, platform, channel) of a line, all None when
+    the stock UI's pattern rejects it."""
+    message = protocol.parse_ui_message(line)
+    if message is None:
+        return (None,) * 5
+    return (message["message"], message["call_sign"], message["node"], message["platform"], message["channel"])
+
+
+def _ui_filters(channel, before):
+    where, args = ["m.body IS NOT NULL"], []
+    if channel is not None:
+        where.append("m.channel = ?")
+        args.append(channel)
+    if before is not None:
+        where.append("(m.epoch, m.seq) < (?, ?)")
+        args += list(before)
+    return where, args
+
+
+def _like_escape(term):
+    return term.replace("!", "!!").replace("%", "!%").replace("_", "!_")

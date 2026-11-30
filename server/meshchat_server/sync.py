@@ -163,6 +163,8 @@ class Syncer:
                 self.state.store.set_meta(_SAVED_SERVICES, json.dumps(
                     {"time": int(self.clock()), "url": url, "services": services}))
                 self._saved_services = services
+            self._discovery_status(ok=True, url=url, error=None, last_ok=int(self.clock()),
+                                   services=len(services), zone_nodes=len(self.discovered))
             return
         self._discovery_failed("http://%s:%s gave no services list: %s" % (host, port, "; ".join(problems)))
 
@@ -170,6 +172,14 @@ class Syncer:
         self._discovery_state(False, "discovery failed (%s); keeping the last known peers (%s), retrying every %ds"
                               % (reason, ", ".join(repr(p) for p in self.node_list()) or "none",
                                  self.cfg.discovery_interval))
+        self._discovery_status(ok=False, error=reason)
+
+    def _discovery_status(self, **fields):
+        """What the status page shows about discovery."""
+        host, port = self._discovery_addr
+        self.state.discovery.update(configured=True, host=host, port=port, path=self._sysinfo_path,
+                                    last_attempt=int(self.clock()), **fields)
+        self.state.status_changed()
 
     def _use_services(self, services, origin=""):
         self.state.services = services
@@ -203,6 +213,7 @@ class Syncer:
     def _discovery_state(self, ok, message):
         if ok != self._discovery_ok:
             (log.info if ok else log.warning)(message)
+            self.state.log_event("info" if ok else "warning", message)
         self._discovery_ok = ok
 
     # -- sync -------------------------------------------------------------
@@ -220,13 +231,26 @@ class Syncer:
     async def cycle(self):
         await self.discover()
         synced = {}
-        for peer in self.node_list():
+        peers = self.node_list()
+        for peer in peers:
             try:
                 await self.sync_peer(peer, synced)
             except HttpClientError as e:
                 self._peer_state(peer, False, str(e))
+                self._record(peer, error=str(e))
         # log_status(): this cycle's entries over the earlier ones
         self.state.sync_status.update(synced)
+        current = {repr(p) for p in peers}
+        for key in [k for k in self.state.peers if k not in current]:
+            del self.state.peers[key]
+        self.state.status_changed()
+
+    def _record(self, peer, **fields):
+        """This server's view of a peer, for the status page."""
+        entry = self.state.peers.setdefault(repr(peer), {
+            "node": peer.name, "host": peer.host, "port": peer.port, "platform": peer.platform,
+            "last_sync": None, "remote_version": None, "version_match": None, "error": None})
+        entry.update(last_attempt=int(self.clock()), **fields)
 
     async def sync_peer(self, peer, synced):
         if self.non_meshchat_until.get(peer.name, 0) > self.clock():
@@ -238,15 +262,18 @@ class Syncer:
             result = await self._get(peer.host, peer.port, target)
         except ConnectFailed as e:
             self._peer_state(peer, False, str(e))
+            self._record(peer, error=str(e))
             return
         if result.status == 404:
             self.non_meshchat_until[peer.name] = self.clock() + self.cfg.non_meshchat_poll_interval
             log.info("%r answered 404, not MeshChat; next try in %ds", peer, self.cfg.non_meshchat_poll_interval)
+            self._record(peer, error="answered 404, not MeshChat; next try in %ds" % self.cfg.non_meshchat_poll_interval)
             return
         if self._md5_ok(result) and result.body:
             changed = self.state.store.merge_remote_users(protocol.parse_user_lines(protocol.split_lines(result.body)))
             if changed:
                 log.debug("%r: %d user entries updated", peer, changed)
+                self.state.users_changed()
 
         my_version = self.state.window().version
         result = await self._get(peer.host, peer.port, "/cgi-bin/meshchat?action=messages_version")
@@ -254,20 +281,27 @@ class Syncer:
         if remote_version and remote_version.decode("latin-1") == my_version:
             synced[peer.name] = self.clock()
             self._peer_state(peer, True, "in sync")
+            self._record(peer, remote_version=my_version, version_match=True, last_sync=int(self.clock()), error=None)
             return
+        self._record(peer, remote_version=remote_version.decode("latin-1") or None, version_match=False)
 
         result = await self._get(peer.host, peer.port, "/cgi-bin/meshchat?action=messages_raw")
         if not self._md5_ok(result):
-            self._peer_state(peer, False, "messages_raw failed the Content-MD5 check (HTTP %d)" % result.status)
+            message = "messages_raw failed the Content-MD5 check (HTTP %d)" % result.status
+            self._peer_state(peer, False, message)
+            self._record(peer, error=message)
             return
         if not result.body:
             self._peer_state(peer, True, "peer has no messages")
+            self._record(peer, error=None)
             return
         synced[peer.name] = self.clock()
         inserted = self.state.add_lines(protocol.split_lines(result.body), peer.name)
         self._peer_state(peer, True, "syncing")
+        self._record(peer, last_sync=int(self.clock()), error=None)
         if inserted:
             log.info("%d new message(s) from %r", len(inserted), peer)
+            self.state.log_event("info", "%d new message(s) from %r" % (len(inserted), peer), peer.name)
 
     @staticmethod
     def _md5_ok(result):
@@ -281,6 +315,7 @@ class Syncer:
                 log.info("%r: %s", peer, message)
             else:
                 log.warning("%r: %s", peer, message)
+            self.state.log_event("info" if ok else "warning", "%r: %s" % (peer, message), peer.name)
         self._peer_ok[key] = ok
 
     async def _get(self, host, port, target):

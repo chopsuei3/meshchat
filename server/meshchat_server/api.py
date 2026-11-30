@@ -37,11 +37,14 @@
 #   and be marked in reasonable ways as differentiate it from the original
 #   version
 
-"""The actions of /cgi-bin/meshchat, mirroring the Lua dispatch chain, plus
-the stock web UI served from the upstream directory unchanged."""
+"""The actions of /cgi-bin/meshchat, mirroring the Lua dispatch chain; this
+server's UI at /meshchat/ with its JSON API at /api/ (webapi.py); and, only
+when classic_ui is on, the stock UI at /meshchat/classic/, unchanged."""
 
 from __future__ import annotations
 
+import asyncio
+import collections
 import email.utils
 import gzip
 import json
@@ -52,7 +55,7 @@ import secrets
 import time
 from urllib.parse import parse_qsl
 
-from . import discovery, protocol
+from . import SERVER_VERSION, discovery, events, protocol, render
 from .http import Response
 
 log = logging.getLogger("meshchat.api")
@@ -78,9 +81,12 @@ class Window:
 
 
 class State:
-    """Live state shared by the API and the sync loop."""
+    """Live state shared by the API, the UI's event stream and the sync loop."""
 
     WINDOW_MAX_AGE = 5  # seconds; the window also depends on the clock
+    USERS_ACTIVE = 240  # the stock UI's presence rules, in seconds
+    USERS_IDLE = 120
+    _DEBOUNCE = {"users": 5.0, "status": 1.0}
 
     def __init__(self, cfg, store, clock=time.time):
         self.cfg = cfg
@@ -88,8 +94,16 @@ class State:
         self.clock = clock
         self.sync_status = {}  # node -> epoch of last good sync
         self.services = []  # MeshChat services last discovered, for meshchat_nodes
+        self.peers = {}  # "name:port" -> this server's view of that peer, for the UI
+        self.discovery = {"configured": bool(cfg.discovery_host)}
+        self.events = collections.deque(maxlen=100)  # recent sync and discovery changes
+        self.hub = events.EventHub()
+        self.started = int(clock())
         self._window = None
         self._window_time = 0.0
+        self._published_seq = store.latest_seq()
+        self._pending = set()
+        self._last_sent = {}
 
     def now(self):
         return int(self.clock())
@@ -105,7 +119,88 @@ class State:
         inserted = self.store.add_lines(lines, source, self.now())
         if inserted:
             self._window = None
+            self._publish_messages()
         return inserted
+
+    # -- events for the UI --------------------------------------------------
+
+    def _publish_messages(self):
+        latest = self.store.latest_seq()
+        if self.hub.subscribers:
+            rows = self.store.ui_after(self._published_seq, 1001)
+            if len(rows) > 1000:
+                self.hub.publish("reset", {})
+            else:
+                for row in rows:
+                    self.hub.publish("message", render.ui_message(row), row["seq"])
+            self.status_changed()
+        self._published_seq = latest
+
+    def users_changed(self):
+        self._schedule("users")
+
+    def status_changed(self):
+        self._schedule("status")
+
+    def _schedule(self, kind):
+        if kind in self._pending or not self.hub.subscribers:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._pending.add(kind)
+        loop.call_later(self._DEBOUNCE[kind], self._flush, kind)
+
+    def _flush(self, kind):
+        self._pending.discard(kind)
+        data = self.users_payload() if kind == "users" else self.status_summary()
+        key = json.dumps(data, sort_keys=True)
+        if self._last_sent.get(kind) != key:
+            self._last_sent[kind] = key
+            self.hub.publish(kind, data)
+
+    def log_event(self, level, text, node=None):
+        self.events.appendleft({"epoch": self.now(), "level": level, "text": text, "node": node})
+        self.status_changed()
+
+    # -- views shared by the JSON API and the stream --------------------------
+
+    def users_payload(self):
+        now = self.now()
+        lines = self.store.local_user_lines() + self.store.remote_user_lines()
+        users = []
+        for user in (protocol.parse_ui_user(line) for line in lines):
+            entry = render.ui_user(user, now, self.USERS_ACTIVE, self.USERS_IDLE) if user else None
+            if entry:
+                users.append(entry)
+        users.sort(key=lambda u: u["epoch"], reverse=True)
+        return {"server_time": now, "active_seconds": self.USERS_ACTIVE, "idle_seconds": self.USERS_IDLE,
+                "users": users}
+
+    def peer_list(self):
+        return sorted(self.peers.values(), key=lambda p: (p["node"], p["port"]))
+
+    def status_summary(self):
+        peers = self.peer_list()
+        return {"in_sync": sum(1 for p in peers if p.get("version_match") and not p.get("error")),
+                "peers": len(peers), "discovery_ok": self.discovery.get("ok"),
+                "version": self.window().version, "latest_seq": self.store.latest_seq()}
+
+    def status_full(self):
+        window = self.window()
+        return dict(self.status_summary(), **{
+            "server_time": self.now(), "started": self.started,
+            "zone": self.cfg.zone, "node": self.cfg.node, "platform": self.cfg.platform,
+            "app_version": self.cfg.app_version, "server_version": SERVER_VERSION,
+            "peer_list": self.peer_list(), "discovery": self.discovery,
+            "sync_count": len(self.sync_status),
+            "sync_status": sorted(({"node": n, "epoch": e} for n, e in self.sync_status.items()),
+                                  key=lambda s: s["epoch"], reverse=True),
+            "window_size": len(window.lines), "messages_stored": self.store.message_count(),
+            "messages_shown": self.store.ui_count(), "search": self.store.fts or "like",
+            "stream_clients": self.hub.subscribers, "events": list(self.events),
+        })
 
 
 class Api:
@@ -116,6 +211,8 @@ class Api:
         self.node = cfg.node.encode()
         self.platform = cfg.platform.encode()
         self._static_cache = {}
+        from .webapi import WebApi  # it builds on this class's helpers
+        self.web = WebApi(cfg, store, state, self)
         self._actions = {
             "messages": self.messages,
             "config": self.config,
@@ -147,19 +244,35 @@ class Api:
         path = req.path
         if path == "/cgi-bin/meshchat":
             return self.cgi(req)
+        if path.startswith("/api/"):
+            return await self.web.handle(req)
         if req.method == "POST":
             return Response(405, [("Allow", "GET, HEAD"), ("Content-type", "text/plain")], b"method not allowed\n")
         # The node health-checks http://<host>:<port>/meshchat and needs a 2xx
-        # without a redirect, so both spellings serve the page directly.
+        # without a redirect, so both spellings serve the page directly. Its
+        # asset URLs are absolute, so it works at either.
         if path in ("/meshchat", "/meshchat/"):
-            return self.static(req, "index.html")
+            return self.static(req, self.cfg.app_dir, "index.html", _APP_HEADERS)
+        if path == "/meshchat/alert.mp3":
+            return self.static(req, self.cfg.ui_dir, "alert.mp3")
+        if path == "/meshchat/classic" or path.startswith("/meshchat/classic/"):
+            return self.classic(req, path[len("/meshchat/classic/"):])
         if path.startswith("/meshchat/"):
-            return self.static(req, path[len("/meshchat/"):])
+            return self.static(req, self.cfg.app_dir, path[len("/meshchat/"):], _APP_HEADERS)
         if path == "/":
             return Response(302, [("Location", "/meshchat/"), ("Content-type", "text/plain")], b"/meshchat/\n")
-        # Served at /meshchat (no slash), index.html's relative asset URLs
-        # resolve against "/", so UI files are reachable there as well.
-        return self.static(req, path[1:])
+        return self.not_found()
+
+    def classic(self, req, name):
+        """The stock UI, unchanged. It inserts peer data into the page as HTML
+        (stored XSS), so it is off unless classic_ui is set."""
+        if not self.cfg.classic_ui:
+            return Response(404, [("Content-type", "text/plain")],
+                            b"The classic MeshChat UI is disabled on this server (classic_ui = no).\n")
+        if req.path == "/meshchat/classic":
+            return Response(301, [("Location", "/meshchat/classic/"), ("Content-type", "text/plain")],
+                            b"/meshchat/classic/\n")
+        return self.static(req, self.cfg.ui_dir, name or "index.html")
 
     def params(self, req):
         """luci.http formvalue(): query string and urlencoded POST body, raw bytes.
@@ -225,6 +338,7 @@ class Api:
         if number is not None and number > now:
             epoch = client_epoch
         self.store.set_local_user(call_sign, protocol.users_line(call_sign, user_id, self.node, epoch, self.platform))
+        self.state.users_changed()
 
     # -- actions ----------------------------------------------------------
 
@@ -346,26 +460,26 @@ class Api:
 
     # -- static UI --------------------------------------------------------
 
-    def static(self, req, name):
+    def static(self, req, directory, name, extra=()):
         if not _UI_FILE.match(name):
             return self.not_found()
-        path = os.path.join(self.cfg.ui_dir, name)
+        path = os.path.join(directory, name)
         try:
             st = os.stat(path)
         except OSError:
             return self.not_found()
         key = (path, st.st_mtime_ns, st.st_size)
-        cached = self._static_cache.get(name)
+        cached = self._static_cache.get(path)
         if cached is None or cached[0] != key:
             with open(path, "rb") as f:
                 data = f.read()
             content_type = _content_type(name)
             packed = gzip.compress(data, 9) if content_type.startswith(_COMPRESSIBLE) else None
             cached = (key, data, packed, content_type, email.utils.formatdate(st.st_mtime, usegmt=True))
-            self._static_cache[name] = cached
+            self._static_cache[path] = cached
         _key, data, packed, content_type, modified = cached
         headers = [("Content-type", content_type), ("Last-Modified", modified),
-                   ("Cache-Control", "no-cache"), ("Vary", "Accept-Encoding")]
+                   ("Cache-Control", "no-cache"), ("Vary", "Accept-Encoding")] + list(extra)
         if req.header("if-modified-since") == modified:
             return Response(304, headers, b"")
         if packed is not None and "gzip" in req.header("accept-encoding"):
@@ -392,7 +506,20 @@ _CONTENT_TYPES = {
     ".mp3": "audio/mpeg",
     ".png": "image/png",
     ".ico": "image/x-icon",
+    ".svg": "image/svg+xml",
+    ".webmanifest": "application/manifest+json",
+    ".json": "application/json",
 }
+
+# This server's UI: nothing but its own files may run or load, so even a
+# rendering bug could not pull in script from a message.
+_APP_HEADERS = (
+    ("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:;"
+                                " media-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self';"
+                                " object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+)
 
 
 def _content_type(name):

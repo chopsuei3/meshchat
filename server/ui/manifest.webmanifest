@@ -1,0 +1,15 @@
+{
+  "name": "MeshChat",
+  "short_name": "MeshChat",
+  "description": "Chat with stations in your MeshChat zone over the AREDN mesh",
+  "start_url": "/meshchat/",
+  "scope": "/meshchat/",
+  "display": "standalone",
+  "background_color": "#0e1115",
+  "theme_color": "#0a58b5",
+  "icons": [
+    {"src": "/meshchat/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/meshchat/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/meshchat/icon.svg", "sizes": "any", "type": "image/svg+xml"}
+  ]
+}

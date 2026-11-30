@@ -111,6 +111,20 @@ class Response:
         self.close = close
 
 
+class StreamResponse(Response):
+    """A response whose body is an async iterator of byte chunks, sent as
+    they come (server-sent events). The connection closes when it ends."""
+
+    __slots__ = ("stream",)
+
+    def __init__(self, status, headers, stream):
+        super().__init__(status, headers, b"", close=True)
+        self.stream = stream
+
+
+STREAM_WRITE_TIMEOUT = 30
+
+
 class _BadRequest(Exception):
     def __init__(self, status):
         super().__init__(status)
@@ -210,6 +224,9 @@ class HttpServer:
             except Exception:
                 log.exception("handler failed for %s %s", request.method, request.target)
                 response = Response(500, [("Content-type", "text/plain")], b"internal error\n", close=True)
+            if isinstance(response, StreamResponse):
+                await self._write_stream(writer, request, response)
+                return
             keep = (request.keep_alive and not response.close and not request.body_too_large
                     and not self._closing)
             await self._write(writer, request, response, keep)
@@ -276,6 +293,25 @@ class HttpServer:
             data += response.body
         writer.write(data)
         await writer.drain()
+
+    async def _write_stream(self, writer, request, response):
+        head = ["HTTP/1.1 %d %s" % (response.status, REASONS.get(response.status, "Unknown"))]
+        head += ["%s: %s" % header for header in response.headers]
+        head.append("Connection: close")
+        stream = response.stream
+        try:
+            writer.write(("\r\n".join(head) + "\r\n\r\n").encode("latin-1"))
+            await writer.drain()
+            if request.method == "HEAD":
+                return
+            async for chunk in stream:
+                writer.write(chunk)
+                # A client that stopped reading must not hold the task forever.
+                await asyncio.wait_for(writer.drain(), STREAM_WRITE_TIMEOUT)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            await stream.aclose()
 
 
 # -- client ---------------------------------------------------------------

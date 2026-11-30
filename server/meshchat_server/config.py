@@ -47,6 +47,7 @@ from typing import List, Tuple
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_UI_DIR = os.path.normpath(os.path.join(_PACKAGE_DIR, "..", "..", "src", "data", "www", "meshchat"))
+DEFAULT_APP_DIR = os.path.normpath(os.path.join(_PACKAGE_DIR, "..", "ui"))
 
 _NO_SPACE = re.compile(r"\S+\Z")
 
@@ -65,7 +66,13 @@ class Config:
 
     bind: str = "0.0.0.0"
     port: int = 8090
-    ui_dir: str = DEFAULT_UI_DIR
+    ui_dir: str = DEFAULT_UI_DIR  # the stock (classic) UI, also the source of alert.mp3
+    app_dir: str = DEFAULT_APP_DIR  # this server's UI, served at /meshchat/
+    classic_ui: bool = False  # serve the stock UI at /meshchat/classic/ (stored-XSS prone)
+
+    max_message_length: int = 1000  # characters, for posts through /api/send
+    send_burst: int = 5  # posts a client may make back to back
+    send_per_minute: int = 20  # sustained posts per minute per client address
 
     db_path: str = "/var/lib/meshchat-server/meshchat.db"
 
@@ -120,6 +127,16 @@ def load_config(path):
     ui_dir = get("http", "ui_dir")
     if ui_dir:
         cfg.ui_dir = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(path)), ui_dir))
+    app_dir = get("http", "app_dir")
+    if app_dir:
+        cfg.app_dir = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(path)), app_dir))
+    classic = get("http", "classic_ui")
+    if classic:
+        cfg.classic_ui = classic.lower() in ("1", "yes", "true", "on")
+
+    cfg.max_message_length = number("ui", "max_message_length", cfg.max_message_length)
+    cfg.send_burst = number("ui", "send_burst", cfg.send_burst)
+    cfg.send_per_minute = number("ui", "send_per_minute", cfg.send_per_minute)
 
     cfg.db_path = get("storage", "db_path", cfg.db_path) or cfg.db_path
 
@@ -149,6 +166,10 @@ def load_config(path):
         raise ConfigError("[http] port out of range")
     if cfg.window_size < 1:
         raise ConfigError("[sync] window_size must be at least 1")
+    if cfg.max_message_length < 1:
+        raise ConfigError("[ui] max_message_length must be at least 1")
+    if cfg.send_burst < 1 or cfg.send_per_minute < 1:
+        raise ConfigError("[ui] send_burst and send_per_minute must be at least 1")
     if cfg.discovery_host:
         discovery_address(cfg.discovery_host)
     return cfg

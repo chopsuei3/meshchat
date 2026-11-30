@@ -101,6 +101,7 @@ async def serve(cfg):
         await stop.wait()
     finally:
         log.info("shutting down")
+        state.hub.close()  # ends every /api/stream so the HTTP server can close
         sync_task.cancel()
         try:
             await sync_task

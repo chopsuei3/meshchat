@@ -240,8 +240,8 @@ class ApiTest(unittest.TestCase):
 
     # -- web UI ---------------------------------------------------------------
 
-    def ui_file(self, name):
-        with open(os.path.join(self.cfg.ui_dir, name), "rb") as f:
+    def ui_file(self, name, directory=None):
+        with open(os.path.join(directory or self.cfg.app_dir, name), "rb") as f:
             return f.read()
 
     def test_ui_paths_200_without_redirect(self):
@@ -250,15 +250,38 @@ class ApiTest(unittest.TestCase):
                 head, body = self.get(path, method=method)
                 self.assertTrue(head.startswith(b"HTTP/1.1 200 OK\r\n"), (path, method, head))
                 self.assertNotIn(b"Location:", head)
+                self.assertIn(b"Content-Security-Policy: default-src 'self'; script-src 'self';", head)
+                self.assertIn(b"X-Content-Type-Options: nosniff", head)
                 self.assertEqual(body, b"" if method == "HEAD" else self.ui_file("index.html"))
 
-    def test_ui_assets_resolve_from_both_bases(self):
-        css = self.ui_file("skeleton.css")
-        self.assertEqual(self.get("/meshchat/skeleton.css")[1], css)
-        self.assertEqual(self.get("/skeleton.css")[1], css)
-        self.assertTrue(self.get("/meshchat/status.html")[0].startswith(b"HTTP/1.1 200"))
-        self.assertTrue(self.get("/meshchat/../cgi-bin/meshchat")[0].startswith(b"HTTP/1.1 404"))
-        self.assertTrue(self.get("/nope.js")[0].startswith(b"HTTP/1.1 404"))
+    def test_ui_assets(self):
+        for name in ("app.js", "util.js", "net.js", "theme.js", "app.css", "sw.js", "manifest.webmanifest",
+                     "icon.svg", "icon-192.png", "icon-512.png"):
+            head, body = self.get("/meshchat/" + name)
+            self.assertTrue(head.startswith(b"HTTP/1.1 200"), (name, head))
+            self.assertEqual(body, self.ui_file(name), name)
+        self.assertIn(b"Content-type: application/javascript", self.get("/meshchat/app.js")[0])
+        self.assertIn(b"Content-type: application/manifest+json", self.get("/meshchat/manifest.webmanifest")[0])
+        # The new-message sound is the stock UI's file.
+        self.assertEqual(self.get("/meshchat/alert.mp3")[1], self.ui_file("alert.mp3", self.cfg.ui_dir))
+        for path in ("/meshchat/../cgi-bin/meshchat", "/nope.js", "/skeleton.css", "/meshchat/skeleton.css",
+                     "/meshchat/sub/app.js"):
+            self.assertTrue(self.get(path)[0].startswith(b"HTTP/1.1 404"), path)
+
+    def test_classic_ui_is_off_by_default(self):
+        for path in ("/meshchat/classic/", "/meshchat/classic/index.html", "/meshchat/classic/chat.js"):
+            head, body = self.get(path)
+            self.assertTrue(head.startswith(b"HTTP/1.1 404"), path)
+            self.assertIn(b"classic_ui", body)
+
+    def test_classic_ui_when_enabled(self):
+        self.cfg.classic_ui = True
+        head, body = self.get("/meshchat/classic/")
+        self.assertTrue(head.startswith(b"HTTP/1.1 200"), head)
+        self.assertEqual(body, self.ui_file("index.html", self.cfg.ui_dir))
+        self.assertEqual(self.get("/meshchat/classic/skeleton.css")[1], self.ui_file("skeleton.css", self.cfg.ui_dir))
+        head, _ = self.get("/meshchat/classic")
+        self.assertIn(b"Location: /meshchat/classic/", head)
 
     def test_keep_alive_pipeline(self):
         req = b"GET /cgi-bin/meshchat?action=messages_version HTTP/1.1\r\nHost: x\r\n\r\n"
