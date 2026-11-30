@@ -40,6 +40,7 @@
 from __future__ import annotations
 
 import configparser
+import ipaddress
 import os
 import re
 from dataclasses import dataclass, field
@@ -48,8 +49,12 @@ from typing import List, Tuple
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_UI_DIR = os.path.normpath(os.path.join(_PACKAGE_DIR, "..", "..", "src", "data", "www", "meshchat"))
 DEFAULT_APP_DIR = os.path.normpath(os.path.join(_PACKAGE_DIR, "..", "ui"))
+DEFAULT_ADMIN_CIDRS = "127.0.0.0/8, ::1/128"
 
 _NO_SPACE = re.compile(r"\S+\Z")
+_CHANNEL = re.compile(r"[^\s\x00-\x1f\x7f]{0,32}\Z")
+_CLOCK = re.compile(r"([01]?\d|2[0-3]):([0-5]\d)\Z")
+PASSWORD_HASH = re.compile(r"pbkdf2_sha256\$(\d+)\$([A-Za-z0-9+/=]+)\$([A-Za-z0-9+/=]+)\Z")
 
 
 class ConfigError(Exception):
@@ -73,8 +78,20 @@ class Config:
     max_message_length: int = 1000  # characters, for posts through /api/send
     send_burst: int = 5  # posts a client may make back to back
     send_per_minute: int = 20  # sustained posts per minute per client address
+    nets_channel: str = "Net"  # where the check-in button posts; "" turns it off
+
+    auto_archive_days: int = 30  # archive channels quiet this long; 0 never
+    purge_min_age_days: int = 7  # purge only messages older than this
+
+    # Who may archive, purge and edit the banner: source addresses, and a
+    # password (hashed) if set.
+    admin_cidrs: list = field(default_factory=lambda: parse_cidrs(DEFAULT_ADMIN_CIDRS))
+    admin_password_hash: str = ""
 
     db_path: str = "/var/lib/meshchat-server/meshchat.db"
+    backup_dir: str = ""  # "" means backups/ next to db_path
+    backup_keep: int = 7  # 0 turns nightly backups off
+    backup_time: Tuple[int, int] = (3, 30)  # local time of day
 
     discovery_host: str = ""  # AREDN node answering sysinfo.json, host[:port]
     discovery_interval: int = 60
@@ -137,8 +154,27 @@ def load_config(path):
     cfg.max_message_length = number("ui", "max_message_length", cfg.max_message_length)
     cfg.send_burst = number("ui", "send_burst", cfg.send_burst)
     cfg.send_per_minute = number("ui", "send_per_minute", cfg.send_per_minute)
+    cfg.nets_channel = get("ui", "nets_channel", cfg.nets_channel)
+
+    cfg.auto_archive_days = number("channels", "auto_archive_days", cfg.auto_archive_days)
+    cfg.purge_min_age_days = number("channels", "purge_min_age_days", cfg.purge_min_age_days)
+
+    cfg.admin_cidrs = parse_cidrs(get("admin", "admin_cidrs", DEFAULT_ADMIN_CIDRS))
+    cfg.admin_password_hash = get("admin", "admin_password_hash", "")
+    if cfg.admin_password_hash and not PASSWORD_HASH.match(cfg.admin_password_hash):
+        raise ConfigError("[admin] admin_password_hash is not a hash from python3 -m meshchat_server --hash-password")
 
     cfg.db_path = get("storage", "db_path", cfg.db_path) or cfg.db_path
+    backup_dir = get("backup", "dir")
+    if backup_dir:
+        cfg.backup_dir = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(path)), backup_dir))
+    cfg.backup_keep = number("backup", "keep", cfg.backup_keep)
+    backup_time = get("backup", "time")
+    if backup_time:
+        m = _CLOCK.match(backup_time)
+        if not m:
+            raise ConfigError("[backup] time must look like 03:30, got %r" % backup_time)
+        cfg.backup_time = (int(m.group(1)), int(m.group(2)))
 
     if get("sync", "api_host") is not None:
         raise ConfigError("[sync] api_host is no longer used: discovery reads the node's own "
@@ -170,9 +206,25 @@ def load_config(path):
         raise ConfigError("[ui] max_message_length must be at least 1")
     if cfg.send_burst < 1 or cfg.send_per_minute < 1:
         raise ConfigError("[ui] send_burst and send_per_minute must be at least 1")
+    if not _CHANNEL.match(cfg.nets_channel):
+        raise ConfigError("[ui] nets_channel must be a channel name: up to 32 characters, no spaces")
+    if cfg.auto_archive_days < 0 or cfg.purge_min_age_days < 0 or cfg.backup_keep < 0:
+        raise ConfigError("auto_archive_days, purge_min_age_days and [backup] keep must not be negative")
     if cfg.discovery_host:
         discovery_address(cfg.discovery_host)
     return cfg
+
+
+def parse_cidrs(raw):
+    """Networks from "10.0.0.0/8, 192.168.1.5" (a bare address is a /32 or /128)."""
+    networks = []
+    for item in re.split(r"[,\s]+", raw or ""):
+        if item:
+            try:
+                networks.append(ipaddress.ip_network(item, strict=False))
+            except ValueError:
+                raise ConfigError("[admin] admin_cidrs: %r is not an address or network" % item)
+    return networks
 
 
 def discovery_address(value):

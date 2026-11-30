@@ -190,7 +190,7 @@ class Migration(unittest.TestCase):
             db.close()
             store = Store(path)
             try:
-                self.assertEqual(store.get_meta("schema_version"), "2")
+                self.assertEqual(store.get_meta("schema_version"), "3")
                 self.assertEqual(store.ui_page()[0]["text"], "from before the upgrade")
                 self.assertEqual(store.window(NOW, 500), [raw])  # sync bytes untouched
                 self.assertEqual([r["id"] for r in store.search(["upgrade"])], ["00000007"])

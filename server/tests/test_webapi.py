@@ -192,7 +192,7 @@ class Endpoints(WebApiCase):
                          peer_line(2, "net check in", call=b"KJ6NET", channel=b"Net", epoch=now - 50)])
         _, _, data = self.get("/api/search?q=tunnel")
         self.assertEqual([m["id"] for m in data["messages"]], ["00000001"])
-        self.assertEqual(data["query"], {"terms": ["tunnel"], "dates": []})
+        self.assertEqual(data["query"], {"terms": ["tunnel"], "dates": [], "from": []})
         _, _, data = self.get("/api/search?q=kj6net&channel=Net")
         self.assertEqual([m["id"] for m in data["messages"]], ["00000002"])
         day = time.strftime("%Y-%m-%d", time.gmtime(now - 50))

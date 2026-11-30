@@ -38,6 +38,7 @@
   <header class="topbar">
     <button class="icon-btn only-narrow" id="open-nav" aria-label="Channels" aria-controls="nav" aria-expanded="false">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+      <span id="nav-badge" class="badge-dot"></span>
     </button>
     <div class="brand">
       <img src="/meshchat/icon.svg" alt="" width="28" height="28">
@@ -47,13 +48,17 @@
       </div>
     </div>
     <div class="top-status">
-      <a id="sync-pill" class="pill" href="#status" title="Peer sync status"></a>
+      <a id="sync-pill" class="pill" href="#status"
+         data-tip="Whether this server has the same newest messages as the other MeshChat nodes in the zone; opens Sync status."></a>
       <span id="conn" class="conn" role="status"><span class="dot" aria-hidden="true"></span><span id="conn-text">Connecting</span></span>
       <span id="updated" class="updated hide-narrow"></span>
     </div>
     <button class="icon-btn" id="open-users" aria-label="Active users" aria-controls="users" aria-expanded="false">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 19v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6M21 19v-1a4 4 0 0 0-3-3.9M16 4.1a3 3 0 0 1 0 5.8"/></svg>
       <span id="users-badge" class="badge-dot"></span>
+    </button>
+    <button class="icon-btn" id="open-help" aria-label="Help" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 0 1 4.8.9c0 1.7-2.4 2.2-2.4 3.6M12 17.2h.01"/></svg>
     </button>
     <button class="icon-btn" id="open-settings" aria-label="Settings" aria-haspopup="dialog">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
@@ -66,20 +71,43 @@
     </div>
     <ul id="channel-list" class="channel-list"></ul>
     <div class="nav-foot">
+      <label class="check" id="show-archived-row" hidden
+             data-tip="Archived channels are hidden here on this server only; their messages are kept and still sync.">
+        <input type="checkbox" id="show-archived"> <span id="show-archived-label">Show archived</span>
+      </label>
       <a href="#status" class="nav-link" id="status-link">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3 8 4-16 3 8h4"/></svg> Sync status
       </a>
       <p class="version" id="version"></p>
     </div>
   </nav>
+  <div class="resizer" id="resize-nav" data-pane="nav" role="separator" aria-orientation="vertical" tabindex="0"
+       aria-label="Resize channel list" data-tip="Drag, or use the arrow keys, to resize; double-click to reset."></div>
 
   <main id="main" class="main">
+    <div id="banner" class="banner" role="note" aria-label="Notice from this server" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11v2a1 1 0 0 0 1 1h2l5 4V6L6 10H4a1 1 0 0 0-1 1ZM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>
+      <div id="banner-text" class="banner-text"></div>
+      <button type="button" class="link-btn" id="banner-edit" hidden>Edit</button>
+      <button type="button" class="icon-btn small" id="banner-hide" aria-label="Hide this notice">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
     <div class="toolbar">
-      <h2 id="view-title" class="view-title">Everything</h2>
+      <div class="view-head">
+        <h2 id="view-title" class="view-title">Everything</h2>
+        <span id="view-archived" class="tag muted-tag" hidden
+              data-tip="Archived on this server: hidden from the channel list until a new message arrives.">archived</span>
+        <button type="button" class="icon-btn small" id="channel-menu" aria-label="Channel options" aria-haspopup="menu"
+                aria-expanded="false" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg>
+        </button>
+      </div>
       <form id="search-form" class="search" role="search">
         <label for="search" class="sr-only">Search all messages</label>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14Z"/></svg>
-        <input id="search" type="search" placeholder="Search text, call sign, node or date" autocomplete="off" maxlength="200">
+        <input id="search" type="search" placeholder="Search text, call sign, node, date or from:CALL" autocomplete="off"
+               maxlength="200" aria-keyshortcuts="/">
       </form>
     </div>
     <div id="search-bar" class="search-bar" hidden>
@@ -88,7 +116,8 @@
     </div>
     <div id="messages" class="messages" tabindex="-1" aria-label="Messages" role="log"></div>
     <button id="jump" class="jump" hidden>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg> <span id="jump-text">New messages</span>
+      <span id="jump-text">New messages</span>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
     </button>
     <form id="composer" class="composer" autocomplete="off">
       <div class="composer-row">
@@ -96,16 +125,22 @@
         <select id="send-channel" class="channel-select"></select>
         <label for="new-channel" class="sr-only">New channel name</label>
         <input id="new-channel" class="new-channel" placeholder="New channel name" maxlength="32" hidden>
-        <span id="count" class="count" aria-live="off"></span>
+        <button type="button" id="checkin" class="chip" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg> Check in
+        </button>
+        <span id="count" class="count" tabindex="0"
+              data-tip="Characters used and the most one message can have."></span>
       </div>
       <div class="composer-input">
         <label for="message" class="sr-only">Message</label>
-        <textarea id="message" rows="1" placeholder="Message" aria-describedby="compose-help compose-error"></textarea>
+        <textarea id="message" rows="1" placeholder="Message · @ to mention" aria-describedby="compose-help compose-error"
+                  aria-autocomplete="list" aria-controls="suggest"></textarea>
         <button type="submit" id="send" class="send" aria-label="Send">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6"/></svg>
         </button>
+        <ul id="suggest" class="suggest" role="listbox" aria-label="Call signs" hidden></ul>
       </div>
-      <p id="compose-help" class="sr-only">Enter sends. Shift and Enter starts a new line.</p>
+      <p id="compose-help" class="sr-only">Enter sends. Shift and Enter starts a new line. Type @ for call sign suggestions.</p>
       <p id="compose-error" class="error" role="alert"></p>
     </form>
   </main>
@@ -124,10 +159,12 @@
     <ol id="event-log" class="event-log"></ol>
   </section>
 
+  <div class="resizer" id="resize-users" data-pane="users" role="separator" aria-orientation="vertical" tabindex="0"
+       aria-label="Resize users panel" data-tip="Drag, or use the arrow keys, to resize; double-click to reset."></div>
   <aside id="users" class="users" aria-label="Active users">
     <h2 class="users-title">Active <span id="users-count" class="count-pill">0</span></h2>
     <ul id="user-list" class="user-list"></ul>
-    <p class="help">Seen in the last 4 minutes; dimmed after 2.</p>
+    <p class="help">Seen in the last 4 minutes; dimmed after 2. Select a call sign to filter or mention.</p>
   </aside>
   <div id="scrim" class="scrim" hidden></div>
 </div>
@@ -148,24 +185,27 @@
         <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
       </div>
     </fieldset>
-    <fieldset>
-      <legend>Times</legend>
-      <div class="segmented">
-        <label><input type="radio" name="clock" value="local"><span>Local</span></label>
-        <label><input type="radio" name="clock" value="utc"><span>UTC</span></label>
-      </div>
-    </fieldset>
+    <div class="settings-row">
+      <fieldset data-tip="Local follows this device's time zone; UTC is the same for everyone. Exports are always UTC.">
+        <legend>Time zone</legend>
+        <div class="segmented">
+          <label><input type="radio" name="clock" value="local"><span>Local</span></label>
+          <label><input type="radio" name="clock" value="utc"><span>UTC</span></label>
+        </div>
+      </fieldset>
+      <fieldset data-tip="Actual shows HH:MM, with the date before today; relative shows “5 min ago”. Hover a time for the other.">
+        <legend>Time display</legend>
+        <div class="segmented">
+          <label><input type="radio" name="time-display" value="actual"><span>Actual</span></label>
+          <label><input type="radio" name="time-display" value="relative"><span>Relative</span></label>
+        </div>
+      </fieldset>
+    </div>
     <fieldset>
       <legend>Alerts</legend>
       <label class="check"><input type="checkbox" id="sound"> Sound for new messages</label>
-      <div class="segmented" id="notify-group">
-        <label><input type="radio" name="notify" value="all"><span>All</span></label>
-        <label><input type="radio" name="notify" value="mentions"><span>Mentions</span></label>
-        <label><input type="radio" name="notify" value="off"><span>Off</span></label>
-      </div>
-      <p class="help" id="notify-help">Browser notifications.</p>
     </fieldset>
-    <fieldset>
+    <fieldset data-tip="Saves the chosen channel and dates as a file; times in it are UTC.">
       <legend>Export log</legend>
       <div class="export-grid">
         <label>Channel <select id="export-channel"></select></label>
@@ -174,7 +214,20 @@
         <label>Format <select id="export-format"><option value="csv">CSV</option><option value="txt">Text</option></select></label>
       </div>
       <a id="export-link" class="button" href="/api/export">Download</a>
-      <p class="help">Times in the export are UTC.</p>
+    </fieldset>
+    <fieldset id="admin-section" hidden>
+      <legend>Admin (this server)</legend>
+      <p class="help" id="admin-help"></p>
+      <div class="admin-signin" id="admin-signin" hidden>
+        <label for="admin-password" class="sr-only">Admin password</label>
+        <input type="password" id="admin-password" placeholder="Admin password" autocomplete="current-password">
+        <button type="button" class="button" id="admin-login">Sign in</button>
+      </div>
+      <p id="admin-error" class="error" role="alert"></p>
+      <div class="admin-actions" id="admin-actions" hidden>
+        <button type="button" class="button secondary" id="admin-banner">Edit banner…</button>
+        <button type="button" class="link-btn" id="admin-logout" hidden>Admin sign out</button>
+      </div>
     </fieldset>
     <div class="dialog-foot">
       <button type="button" id="sign-out" class="danger-btn">Sign out</button>
@@ -182,6 +235,113 @@
     </div>
   </form>
 </dialog>
+
+<dialog id="help" class="dialog help-dialog" aria-labelledby="help-title">
+  <form method="dialog" class="dialog-body">
+    <div class="dialog-head">
+      <h2 id="help-title">Help</h2>
+      <button class="icon-btn" value="close" aria-label="Close">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <section>
+      <h3>Creating a channel</h3>
+      <p>There is no create button: choose “New channel…” in the menu under the message box, type a name and post. The channel appears on every node in the zone once that message syncs. Names are up to 32 characters, without spaces.</p>
+    </section>
+    <section>
+      <h3>@mentions</h3>
+      <p>Type @ and a call sign; suggestions come from active users and everyone who has posted. Mentions of you are highlighted and collected under Mentions, ignoring case and SSIDs such as -1. Stations on stock MeshChat see the @CALLSIGN as plain text.</p>
+    </section>
+    <section>
+      <h3>Why messages can't be edited or deleted</h3>
+      <p>Every message is copied to every MeshChat node in the zone, and nodes only ever add messages they don't have. An edit or delete could never reach the other nodes, so messages stay as sent.</p>
+    </section>
+    <section>
+      <h3>Archive and purge</h3>
+      <p>Archiving hides a channel from the list on this server only; its messages stay and still sync, and a new message brings it back. Purging deletes a channel's old messages from this server's history, never the newest <span class="help-window">500</span> that every node shares, nor anything newer than <span class="help-age">7 days</span>. Only admins can do either, and other nodes keep their copies.</p>
+    </section>
+    <section>
+      <h3>The sync indicator</h3>
+      <p>“In sync 1/1” means this server has the same newest messages as each MeshChat node it found in the zone; amber or red means some or all differ or can't be reached. Live means updates arrive at once, Polling that the page checks every 15 seconds. Open it for the details and the server log.</p>
+    </section>
+    <section>
+      <h3>Times</h3>
+      <p>Local uses this device's time zone, UTC the same clock for everyone; exports are always UTC. Times show as HH:MM (with the date before today) or as relative times like “5 min ago”, chosen in Settings. Hover over a time to see the other format.</p>
+    </section>
+    <section>
+      <h3>Keyboard shortcuts</h3>
+      <dl class="keys">
+        <dt><kbd>/</kbd></dt><dd>Search</dd>
+        <dt><kbd>Esc</kbd></dt><dd>Close a panel, menu or suggestion list</dd>
+        <dt><kbd>Alt</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd></dt><dd>Previous or next channel</dd>
+        <dt><kbd>Enter</kbd></dt><dd>Send (<kbd>Shift</kbd> + <kbd>Enter</kbd> for a new line)</dd>
+        <dt><kbd>@</kbd></dt><dd>Mention: <kbd>↑</kbd> <kbd>↓</kbd> to choose, <kbd>Enter</kbd> or <kbd>Tab</kbd> to insert</dd>
+        <dt><kbd>←</kbd> / <kbd>→</kbd></dt><dd>On a panel edge: resize it</dd>
+      </dl>
+    </section>
+  </form>
+</dialog>
+
+<dialog id="purge-dialog" class="dialog" aria-labelledby="purge-title">
+  <form method="dialog" class="dialog-body" id="purge-form">
+    <div class="dialog-head">
+      <h2 id="purge-title">Purge old messages</h2>
+      <button class="icon-btn" value="close" aria-label="Close">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <p id="purge-summary">Counting…</p>
+    <ul id="purge-counts" class="purge-counts"></ul>
+    <label class="check" id="purge-confirm-row" hidden><input type="checkbox" id="purge-confirm"> <span id="purge-confirm-text"></span></label>
+    <p id="purge-error" class="error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" value="cancel" id="purge-cancel">Cancel</button>
+      <button type="button" class="button danger" id="purge-go" disabled>Purge</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="banner-dialog" class="dialog" aria-labelledby="banner-title">
+  <form method="dialog" class="dialog-body" id="banner-form">
+    <div class="dialog-head">
+      <h2 id="banner-title">Banner</h2>
+      <button class="icon-btn" value="close" aria-label="Close">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <label for="banner-input" class="field-label">Shown at the top for everyone using this server (not on other nodes). Links work.</label>
+    <textarea id="banner-input" rows="4" maxlength="500" placeholder="Weekly net Tuesdays 19:30 on #Net"></textarea>
+    <p class="help"><span id="banner-count">0</span>/500</p>
+    <p id="banner-error" class="error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button secondary" id="banner-clear">Remove banner</button>
+      <button type="button" class="button" id="banner-save">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="checkin-dialog" class="dialog small-dialog" aria-labelledby="checkin-title">
+  <form method="dialog" class="dialog-body">
+    <h2 id="checkin-title">Check in?</h2>
+    <p>Post <strong id="checkin-text"></strong> to <strong id="checkin-channel"></strong>.</p>
+    <div class="dialog-actions">
+      <button type="submit" class="button secondary" value="cancel">Cancel</button>
+      <button type="submit" class="button" value="ok" id="checkin-go">Check in</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="copy-dialog" class="dialog small-dialog" aria-labelledby="copy-title">
+  <form method="dialog" class="dialog-body">
+    <h2 id="copy-title">Link to this message</h2>
+    <p class="help">Copying isn't available here; select the link and copy it.</p>
+    <input id="copy-input" readonly aria-labelledby="copy-title">
+    <div class="dialog-actions"><button type="submit" class="button" value="ok">Done</button></div>
+  </form>
+</dialog>
+
+<div id="tip" class="tip" role="tooltip" hidden></div>
+<div id="toast" class="toast" role="status" hidden></div>
 <noscript><p class="noscript">MeshChat needs JavaScript.</p></noscript>
 </body>
 </html>

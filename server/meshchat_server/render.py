@@ -45,6 +45,10 @@ station in the zone can run script in every viewer's browser. Here every
 field is HTML-escaped first; links are then found in the escaped text, and
 only http/https URLs and bare *.local.mesh host names become links. The UI
 inserts ``html`` (and nothing else) as markup; all other fields go in as text.
+
+Mentions are a text convention: "@CALL" as a word of its own, outside links.
+They are matched on the call sign only (base_call), so @kn6skp, @KN6SKP-1
+and @KN6SKP/M all mention KN6SKP. Stock MeshChat shows them as plain text.
 """
 
 import html
@@ -62,10 +66,25 @@ _LINK = re.compile(
 )
 _TRAILING = ".,:;!?)]}"
 _NODE = re.compile(r"%s(?:\.%s)*(?::\d{1,5})?\Z" % (_LABEL, _LABEL))
+# "@" not joined to a word (user@host), then letters and digits with at least
+# one letter, "/" parts (KN6SKP/M) and an SSID (-1), not followed by more of
+# a word or a host name (@kn6skp-hap, @kn6skp.local.mesh, @kn6skp:8080).
+_MENTION = re.compile(
+    r"(?<![\w@./:-])@(?P<call>(?=[A-Za-z0-9/]*[A-Za-z])[A-Za-z0-9]+(?:/[A-Za-z0-9]+)*(?:-[0-9]{1,2})?)"
+    r"(?![\w@-]|[./:]\w)")
+_SSID = re.compile(r"-[0-9]{1,2}\Z")
 
 
 def escape(text):
     return html.escape(text, quote=True)
+
+
+def base_call(call):
+    """The call sign alone, upper case: no SSID (-1), and of "/" parts
+    (VE3/W6EOC, KN6SKP/M) the longest. Mentions match on this."""
+    call = _SSID.sub("", (call or "").strip().upper())
+    parts = [part for part in call.split("/") if part]
+    return max(parts, key=len) if len(parts) > 1 else call
 
 
 def _trim(link):
@@ -80,25 +99,65 @@ def _trim(link):
     return link
 
 
-def linkify(escaped):
-    """Wrap links in already-escaped text in <a> elements."""
-    out, pos = [], 0
+def _links(escaped):
+    """(start, end, markup) of each link in already-escaped text."""
+    found = []
     for m in _LINK.finditer(escaped):
         link = _trim(m.group(0))
         if not link or (m.group("url") and re.fullmatch(r"https?://", link, re.IGNORECASE)):
             continue
         href = link if m.group("url") else "http://" + link
-        out.append(escaped[pos:m.start()])
-        out.append('<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>' % (href, link))
-        pos = m.start() + len(link)
+        found.append((m.start(), m.start() + len(link),
+                      '<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>' % (href, link)))
+    return found
+
+
+def _mentions(escaped, links):
+    """(start, end, markup) of each mention outside the links, and the base
+    call signs mentioned, in order of first appearance."""
+    found, calls = [], []
+    for m in _MENTION.finditer(escaped):
+        if any(start <= m.start() < end for start, end, _ in links):
+            continue
+        call = base_call(m.group("call"))
+        if call not in calls:
+            calls.append(call)
+        found.append((m.start(), m.end(), '<span class="at" data-call="%s">%s</span>' % (escape(call), m.group(0))))
+    return found, calls
+
+
+def _splice(escaped, pieces):
+    out, pos = [], 0
+    for start, end, markup in sorted(pieces):
+        out.append(escaped[pos:start])
+        out.append(markup)
+        pos = end
     out.append(escaped[pos:])
     return "".join(out)
 
 
+def linkify(escaped):
+    """Wrap links in already-escaped text in <a> elements."""
+    return _splice(escaped, _links(escaped))
+
+
+def render_text(text):
+    """(safe HTML, base call signs mentioned) for message text: escaped,
+    links and mentions marked up, line breaks kept."""
+    escaped = escape(text.replace("\r\n", "\n").replace("\r", "\n"))
+    links = _links(escaped)
+    mentions, calls = _mentions(escaped, links)
+    return _splice(escaped, links + mentions).replace("\n", "<br>"), calls
+
+
 def message_html(text):
     """Message text as safe HTML: escaped, linked, line breaks kept."""
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return linkify(escape(text)).replace("\n", "<br>")
+    return render_text(text)[0]
+
+
+def mentions(text):
+    """Base call signs a message mentions."""
+    return render_text(text)[1]
 
 
 def node_url(node, platform):
@@ -117,6 +176,7 @@ def node_url(node, platform):
 def ui_message(row):
     """The JSON object the UI gets for one stored message."""
     text = row["text"]
+    markup, calls = render_text(text)
     return {
         "seq": row["seq"],
         "id": row["id"],
@@ -127,7 +187,8 @@ def ui_message(row):
         "platform": row["platform"],
         "channel": row["channel"],
         "text": text,
-        "html": message_html(text),
+        "html": markup,
+        "mentions": calls,
     }
 
 

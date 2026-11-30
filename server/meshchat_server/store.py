@@ -48,6 +48,11 @@ the unescaped message text, NULL when that pattern rejects the line, which
 then syncs but is never shown), and a full-text index over them for search
 (FTS5 with the trigram tokenizer for substring matches, else word tokens,
 else plain LIKE when this SQLite has no FTS5).
+
+Schema 3 adds the call signs each message mentions, this server's channel
+archive, and the ids of purged messages. Purging deletes only messages
+outside the sync window, so the window (and messages_version) never change;
+their ids are kept so a peer that still has them cannot bring them back.
 """
 
 from __future__ import annotations
@@ -56,11 +61,11 @@ import logging
 import os
 import sqlite3
 
-from . import protocol
+from . import protocol, render
 
 log = logging.getLogger("meshchat.store")
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -85,14 +90,27 @@ CREATE TABLE IF NOT EXISTS meta (
     name  TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS channel_state (
+    name       TEXT PRIMARY KEY,
+    archived   INTEGER NOT NULL,    -- 1: hidden from this server's channel lists
+    changed    INTEGER NOT NULL,    -- when it was last archived or unarchived
+    auto       INTEGER NOT NULL,    -- 1: archived for inactivity, not by an admin
+    last_epoch NUMERIC              -- its newest message when archived
+);
+CREATE TABLE IF NOT EXISTS purged (
+    id   TEXT PRIMARY KEY,          -- a purged message; never stored again
+    time INTEGER NOT NULL
+);
 """
 
 # Schema 2: display fields of each line, as the stock UI's pattern sees them.
+# Schema 3: mentions, " CALL1 CALL2 " (base call signs), NULL for none.
 _UI_COLUMNS = (("body", "TEXT"), ("call_sign", "TEXT"), ("node", "TEXT"), ("platform", "TEXT"),
-               ("channel", "TEXT"))
+               ("channel", "TEXT"), ("mentions", "TEXT"))
 _UI_INDEXES = """
 CREATE INDEX IF NOT EXISTS messages_ui ON messages (epoch, seq) WHERE body IS NOT NULL;
 CREATE INDEX IF NOT EXISTS messages_ui_channel ON messages (channel, epoch, seq) WHERE body IS NOT NULL;
+CREATE INDEX IF NOT EXISTS messages_mentions ON messages (epoch, seq) WHERE mentions IS NOT NULL;
 """
 _FTS_COLUMNS = "body, call_sign, node, channel"
 _FTS_TRIGGERS = """
@@ -140,10 +158,10 @@ class Store:
 
     def _backfill_ui_columns(self):
         rows = self.db.execute("SELECT seq, raw FROM messages").fetchall()
-        self.db.executemany("UPDATE messages SET body = ?, call_sign = ?, node = ?, platform = ?, channel = ?"
-                            " WHERE seq = ?", [_ui_values(bytes(raw)) + (seq,) for seq, raw in rows])
+        self.db.executemany("UPDATE messages SET body = ?, call_sign = ?, node = ?, platform = ?, channel = ?,"
+                            " mentions = ? WHERE seq = ?", [_ui_values(bytes(raw)) + (seq,) for seq, raw in rows])
         if rows:
-            log.info("schema 2: display fields filled in for %d stored messages", len(rows))
+            log.info("schema %d: display fields filled in for %d stored messages", SCHEMA_VERSION, len(rows))
 
     def _setup_fts(self):
         """The full-text mode in use: "trigram", "unicode61" or None (LIKE)."""
@@ -211,27 +229,27 @@ class Store:
             for token, (epoch, line) in candidates.items():
                 if not epoch < valid_time:
                     continue
+                msg_id = token.decode("ascii")
                 cur = self.db.execute(
                     "INSERT OR IGNORE INTO messages (id, idnum, epoch, raw, received, source,"
-                    " body, call_sign, node, platform, channel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (token.decode("ascii"), protocol.lua_hex(token), epoch, line, int(now), source)
-                    + _ui_values(line),
+                    " body, call_sign, node, platform, channel, mentions)"
+                    " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM purged WHERE id = ?)",
+                    (msg_id, protocol.lua_hex(token), epoch, line, int(now), source) + _ui_values(line) + (msg_id,),
                 )
                 if cur.rowcount:
                     inserted.append(line)
         return inserted
 
     def has_id(self, msg_id):
-        return self.db.execute("SELECT 1 FROM messages WHERE id = ?", (msg_id,)).fetchone() is not None
+        """Whether the id is stored, or was purged here."""
+        return self.db.execute("SELECT 1 FROM messages WHERE id = ? UNION ALL SELECT 1 FROM purged WHERE id = ?",
+                               (msg_id, msg_id)).fetchone() is not None
 
     def window(self, now, size):
         """Newest ``size`` messages in sort_and_trim_db() order (epoch, then id)."""
         valid_time = now + protocol.VALID_FUTURE_MESSAGE_TIME
-        rows = self.db.execute(
-            "SELECT raw FROM messages WHERE epoch < ?"
-            " ORDER BY epoch DESC, idnum DESC, raw DESC LIMIT ?",
-            (valid_time, size),
-        ).fetchall()
+        rows = self.db.execute("SELECT raw FROM messages WHERE epoch < ? %s LIMIT ?" % _WINDOW_ORDER,
+                               (valid_time, size)).fetchall()
         rows.reverse()
         return [bytes(row[0]) for row in rows]
 
@@ -249,9 +267,16 @@ class Store:
     def ui_count(self):
         return self.db.execute("SELECT COUNT(*) FROM messages WHERE body IS NOT NULL").fetchone()[0]
 
-    def ui_page(self, channel=None, before=None, limit=100):
-        where, args = _ui_filters(channel, before)
+    def ui_page(self, channel=None, before=None, limit=100, mention=None, call=None):
+        """A page of history, newest first. ``mention``: only messages that
+        mention this base call sign; ``call``: only posts from this call sign."""
+        where, args = _ui_filters(channel, before, mention=mention, call=call)
         return self._ui_rows(where, args, "m.epoch DESC, m.seq DESC", limit)
+
+    def ui_newer(self, channel=None, after=None, limit=100, mention=None, call=None):
+        """The page after the (epoch, seq) cursor ``after``, oldest first."""
+        where, args = _ui_filters(channel, None, after=after, mention=mention, call=call)
+        return self._ui_rows(where, args, "m.epoch, m.seq", limit)
 
     def ui_after(self, seq, limit=500):
         """Displayable rows inserted after ``seq``, in arrival order."""
@@ -261,11 +286,14 @@ class Store:
         rows = self._ui_rows(["m.body IS NOT NULL", "m.id = ?"], [msg_id], "m.seq", 1)
         return rows[0] if rows else None
 
-    def search(self, terms, ranges=(), channel=None, before=None, limit=100):
+    def search(self, terms, ranges=(), channel=None, before=None, limit=100, mention=None, calls=()):
         """Rows containing every term (in body, call sign, node or channel,
         case-insensitively) and, if any ranges are given, with an epoch in
-        one of the [start, end) ranges."""
-        where, args = _ui_filters(channel, before)
+        one of the [start, end) ranges; if ``calls``, posted by one of them."""
+        where, args = _ui_filters(channel, before, mention=mention)
+        if calls:
+            where.append("(%s)" % " OR ".join("m.call_sign = ? COLLATE NOCASE" for _ in calls))
+            args += list(calls)
         fts = []
         for term in terms:
             if self.fts == "trigram" and len(term) >= 3:
@@ -299,6 +327,19 @@ class Store:
             args.append(channel)
         return self.db.execute(sql, args).fetchone()[0]
 
+    def call_signs(self, limit=2000):
+        """[(call sign, newest epoch)] of everyone who posted, newest first,
+        one entry per call sign whatever its case."""
+        return self.db.execute("SELECT call_sign, MAX(epoch) FROM messages WHERE body IS NOT NULL AND call_sign != ''"
+                               " GROUP BY upper(call_sign) ORDER BY MAX(epoch) DESC LIMIT ?", (limit,)).fetchall()
+
+    def mentions_after(self, call, seq, limit=500):
+        """[(seq, channel, call sign)] of the newest ``limit`` messages after
+        ``seq`` that mention the base call sign ``call``, newest first."""
+        return self.db.execute("SELECT seq, channel, call_sign FROM messages WHERE seq > ? AND mentions IS NOT NULL"
+                               " AND instr(mentions, ?) > 0 ORDER BY seq DESC LIMIT ?",
+                               (seq, " %s " % call, limit)).fetchall()
+
     def export_rows(self, channel=None, start=None, end=None, limit=100000):
         where, args = _ui_filters(channel, None)
         if start is not None:
@@ -312,6 +353,91 @@ class Store:
     def _ui_rows(self, where, args, order, limit):
         sql = "%s WHERE %s ORDER BY %s LIMIT ?" % (_UI_SELECT, " AND ".join(where), order)
         return [dict(zip(_UI_FIELDS, row)) for row in self.db.execute(sql, list(args) + [limit])]
+
+    # -- channel archive (this server only) ---------------------------------
+
+    def channel_states(self):
+        """{name: {archived, changed, auto, last_epoch}} of every channel
+        ever archived."""
+        rows = self.db.execute("SELECT name, archived, changed, auto, last_epoch FROM channel_state").fetchall()
+        return {name: {"archived": bool(archived), "changed": changed, "auto": bool(auto), "last_epoch": last}
+                for name, archived, changed, auto, last in rows}
+
+    def archived_channels(self):
+        return sorted(row[0] for row in self.db.execute("SELECT name FROM channel_state WHERE archived = 1"))
+
+    def set_archived(self, name, archived, now, auto=False):
+        with self.db:
+            self._set_archived(name, archived, now, auto)
+
+    def _set_archived(self, name, archived, now, auto):
+        newest = self.db.execute("SELECT MAX(epoch) FROM messages WHERE body IS NOT NULL AND channel = ?",
+                                 (name,)).fetchone()[0]
+        self.db.execute("INSERT OR REPLACE INTO channel_state (name, archived, changed, auto, last_epoch)"
+                        " VALUES (?, ?, ?, ?, ?)", (name, int(archived), int(now), int(auto and archived), newest))
+
+    def unarchive_for(self, lines, now):
+        """Unarchive the channels of just-stored lines that are newer than
+        anything the channel had when it was archived (an old message
+        arriving late from a peer does not count). Returns those channels."""
+        archived = dict(self.db.execute("SELECT name, last_epoch FROM channel_state WHERE archived = 1").fetchall())
+        if not archived:
+            return []
+        names = []
+        for line in lines:
+            message = protocol.parse_ui_message(line)
+            if message is None or message["channel"] not in archived or message["channel"] in names:
+                continue
+            newest = archived[message["channel"]]
+            if newest is None or (message["epoch"] is not None and message["epoch"] > newest):
+                names.append(message["channel"])
+        if names:
+            with self.db:
+                for name in names:
+                    self._set_archived(name, False, now, False)
+        return names
+
+    def auto_archive(self, now, days, exempt=()):
+        """Archive channels whose newest message is more than ``days`` old,
+        unless their archive state changed within that time (an admin
+        unarchived them). Returns the channels archived."""
+        cutoff = now - days * 86400
+        states = self.channel_states()
+        rows = self.db.execute("SELECT channel FROM messages WHERE body IS NOT NULL GROUP BY channel"
+                               " HAVING MAX(epoch) < ?", (cutoff,)).fetchall()
+        names = [name for (name,) in rows if name not in exempt
+                 and not states.get(name, {}).get("archived") and states.get(name, {}).get("changed", 0) < cutoff]
+        if names:
+            with self.db:
+                for name in names:
+                    self._set_archived(name, True, now, True)
+        return names
+
+    # -- purge (this server only) -------------------------------------------
+
+    def purge_counts(self, channel, now, window_size, min_age):
+        """How a purge of ``channel`` would go: {total, in_window, too_new,
+        purgeable}. Only messages outside the newest-``window_size`` sync
+        window and older than ``min_age`` seconds can be purged."""
+        total, in_window, too_new = self.db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(w.seq IS NOT NULL), 0), COALESCE(SUM(w.seq IS NULL AND m.epoch >= ?), 0)"
+            " FROM messages m LEFT JOIN (%s) w ON w.seq = m.seq WHERE m.body IS NOT NULL AND m.channel = ?"
+            % _WINDOW_SEQS,
+            (now - min_age, now + protocol.VALID_FUTURE_MESSAGE_TIME, window_size, channel)).fetchone()
+        return {"total": total, "in_window": in_window, "too_new": too_new, "purgeable": total - in_window - too_new}
+
+    def purge(self, channel, now, window_size, min_age):
+        """Delete the purgeable messages of ``channel`` (see purge_counts)
+        and remember their ids. Returns how many were deleted."""
+        with self.db:
+            rows = self.db.execute(
+                "SELECT seq, id FROM messages WHERE body IS NOT NULL AND channel = ? AND epoch < ?"
+                " AND seq NOT IN (%s)" % _WINDOW_SEQS,
+                (channel, now - min_age, now + protocol.VALID_FUTURE_MESSAGE_TIME, window_size)).fetchall()
+            self.db.executemany("INSERT OR IGNORE INTO purged (id, time) VALUES (?, ?)",
+                                [(msg_id, int(now)) for _, msg_id in rows])
+            self.db.executemany("DELETE FROM messages WHERE seq = ?", [(seq,) for seq, _ in rows])
+        return len(rows)
 
     # -- users ------------------------------------------------------------
 
@@ -345,16 +471,23 @@ class Store:
         return len(changed)
 
 
+_WINDOW_ORDER = "ORDER BY epoch DESC, idnum DESC, raw DESC"
+# The seqs of the sync window; parameters: the valid-time limit, the window size.
+_WINDOW_SEQS = "SELECT seq FROM messages WHERE epoch < ? %s LIMIT ?" % _WINDOW_ORDER
+
+
 def _ui_values(line):
-    """(body, call_sign, node, platform, channel) of a line, all None when
-    the stock UI's pattern rejects it."""
+    """(body, call_sign, node, platform, channel, mentions) of a line, all
+    None when the stock UI's pattern rejects it."""
     message = protocol.parse_ui_message(line)
     if message is None:
-        return (None,) * 5
-    return (message["message"], message["call_sign"], message["node"], message["platform"], message["channel"])
+        return (None,) * 6
+    calls = render.mentions(message["message"])
+    return (message["message"], message["call_sign"], message["node"], message["platform"], message["channel"],
+            " %s " % " ".join(calls) if calls else None)
 
 
-def _ui_filters(channel, before):
+def _ui_filters(channel, before, after=None, mention=None, call=None):
     where, args = ["m.body IS NOT NULL"], []
     if channel is not None:
         where.append("m.channel = ?")
@@ -362,6 +495,15 @@ def _ui_filters(channel, before):
     if before is not None:
         where.append("(m.epoch, m.seq) < (?, ?)")
         args += list(before)
+    if after is not None:
+        where.append("(m.epoch, m.seq) > (?, ?)")
+        args += list(after)
+    if mention:
+        where.append("m.mentions IS NOT NULL AND instr(m.mentions, ?) > 0")
+        args.append(" %s " % mention)
+    if call:
+        where.append("m.call_sign = ? COLLATE NOCASE")
+        args.append(call)
     return where, args
 
 

@@ -3,10 +3,11 @@
 // to polling when a stream cannot be kept open.
 
 export class ApiError extends Error {
-  constructor(message, status, retryAfter) {
+  constructor(message, status, retryAfter, data) {
     super(message);
     this.status = status;
     this.retryAfter = retryAfter || 0;
+    this.data = data || null;
   }
 }
 
@@ -32,7 +33,7 @@ async function call(method, path, params, body) {
   try { data = await response.json(); } catch { /* not JSON */ }
   if (!response.ok) {
     throw new ApiError((data && data.error) || `The server answered ${response.status}.`, response.status,
-                       Number(response.headers.get("Retry-After")) || 0);
+                       Number(response.headers.get("Retry-After")) || 0, data);
   }
   return data;
 }
@@ -42,7 +43,7 @@ export const api = {
   post: (path, body, params) => call("POST", path, params, body),
 };
 
-const EVENTS = ["hello", "message", "users", "status", "ping", "reset"];
+const EVENTS = ["hello", "message", "users", "status", "ping", "reset", "banner", "channels"];
 const POLL_EVERY = 15000;
 const PROBE_EVERY = 60000;
 
@@ -160,6 +161,8 @@ export class Live {
         }
         this.h.onEvent("users", data.users);
         this.h.onEvent("status", data.status);
+        if (data.banner) this.h.onEvent("banner", data.banner);
+        if (data.archived) this.h.onEvent("channels", { archived: data.archived, purged: null });
       } catch {
         if (this.mode !== "live") this.setMode("offline");
       }

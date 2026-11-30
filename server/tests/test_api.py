@@ -255,7 +255,7 @@ class ApiTest(unittest.TestCase):
                 self.assertEqual(body, b"" if method == "HEAD" else self.ui_file("index.html"))
 
     def test_ui_assets(self):
-        for name in ("app.js", "util.js", "net.js", "theme.js", "app.css", "sw.js", "manifest.webmanifest",
+        for name in ("app.js", "util.js", "net.js", "theme.js", "app.css", "manifest.webmanifest",
                      "icon.svg", "icon-192.png", "icon-512.png"):
             head, body = self.get("/meshchat/" + name)
             self.assertTrue(head.startswith(b"HTTP/1.1 200"), (name, head))

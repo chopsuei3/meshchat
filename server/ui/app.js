@@ -1,46 +1,113 @@
 // MeshChat UI (meshchat-server; modified version of MeshChat, GPLv3 + AREDN terms).
 //
 // Everything a peer sent is untrusted. It reaches the page only as text
-// (util.h) or, for message bodies, as the `html` the server built by escaping
-// the text and then adding links. Nothing else is ever assigned to innerHTML.
+// (util.h) or, for message bodies and the banner, as the `html` the server
+// built by escaping the text and then marking up links and @mentions.
+// Nothing else is ever assigned to innerHTML.
 
-import { h, $, store, randomId, clock, timeOfDay, exact, isoDate, dayKey, dayLabel, relative, ago } from "./util.js";
+import { h, $, store, randomId, clock, timeOfDay, actualTime, exact, isoDate, dayKey, dayLabel, relative, ago,
+         baseCall } from "./util.js";
 import { api, ApiError, Live } from "./net.js";
+import { initTips, hide as hideTip } from "./tips.js";
+import { initPanes } from "./panes.js";
+import { openMenu, closeMenu } from "./menu.js";
 
 const CALL_SIGN = /^[A-Za-z0-9/_.-]{1,32}$/;
 const CHANNEL = /^[^\s\x00-\x1f\x7f]{1,32}$/;
 const NEW_CHANNEL = "\u0000new";
+const MENTIONS = "\u0000mentions"; // the Mentions view; no channel name can hold a NUL
 const GROUP_GAP = 300; // seconds between posts that still share a header
+const PERMALINK = /^#msg-([0-9A-Fa-f]{1,32})$/;
+const HEX = "0123456789abcdef";
 
 const S = {
   cfg: null,
-  me: null, // { call, id }
-  view: null, // null: Everything, else a channel name ("" is never a view)
+  me: null, // { call, id, base }
+  view: null, // null: Everything; MENTIONS; else a channel name
   messages: new Map(), // seq -> message shown in the list
   order: [],
-  more: false,
+  more: false, // older messages exist
   before: null,
   loadingOlder: false,
+  newerMore: false, // opened at a permalink: newer messages exist below
+  after: null,
+  loadingNewer: false,
+  pendingLive: [],
+  loadToken: 0,
+  targetSeq: null,
   search: null, // { q } while showing results
-  channels: new Map(), // name -> { name, count, unread, last_seq }
+  channels: new Map(), // name -> { name, count, unread, last_seq, archived }
+  archivedKey: "",
   noneUnread: 0,
-  read: null, // { default: seq, channels: { name: seq } }
+  mentionUnread: new Map(), // seq -> channel
+  read: null, // { default: seq, channels: { name: seq }, mentions: seq }
   dividerMarks: null,
   users: [],
+  callSigns: [], // everyone who has posted, newest first
+  knownCalls: new Set(), // their base call signs
   status: null,
   latestSeq: 0,
   sendChannel: "",
-  settings: { clock: store.get("clock", "local"), sound: store.get("sound", true), notify: store.get("notify", "mentions") },
+  banner: null,
+  admin: { allowed: false, password: false, active: false },
+  favorites: store.get("favorites", []),
+  showArchived: store.get("showArchived", false),
+  navOrder: [],
+  newCount: 0,
+  settings: { clock: store.get("clock", "local"), sound: store.get("sound", true),
+              timeDisplay: store.get("timeDisplay", "actual") },
 };
 let live = null;
 let renderQueued = null;
-let mentionPattern = null;
+
+// -- small helpers ---------------------------------------------------------------
+
+const SVG = "http://www.w3.org/2000/svg";
+function icon(d) {
+  const svg = document.createElementNS(SVG, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(SVG, "path");
+  path.setAttribute("d", d);
+  svg.append(path);
+  return svg;
+}
+const ICON_LINK = "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1";
+const ICON_STAR = "m12 3 2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3 6.5 20.2l1-6.2L3 9.6l6.2-.9Z";
+
+function isChannel(view) {
+  return typeof view === "string" && view !== MENTIONS;
+}
+
+function channelLabel(name) {
+  return name ? "#" + name : "no channel";
+}
+
+let toastTimer = null;
+function toast(text) {
+  const el = $("#toast");
+  el.textContent = text;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 3500);
+}
+
+function announce(text) {
+  $("#announce").textContent = text;
+}
 
 // -- start-up ------------------------------------------------------------------
 
 async function init() {
   wire();
+  initTips({ time: timeTip });
+  initPanes();
   clock.utc = S.settings.clock === "utc";
+  // No service worker: it needs HTTPS or localhost, and the mesh is plain HTTP.
+  // Drop one an earlier version may have registered on localhost.
+  if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+    navigator.serviceWorker.getRegistrations().then((list) => list.forEach((r) => r.unregister())).catch(() => {});
+  }
   for (;;) {
     try {
       S.cfg = await api.get("/api/config");
@@ -52,14 +119,15 @@ async function init() {
     }
   }
   clock.sync(S.cfg.server_time);
+  S.banner = S.cfg.banner;
+  S.admin = S.cfg.admin || S.admin;
   $("#zone-name").textContent = S.cfg.zone;
   $("#node-name").textContent = S.cfg.node;
   $("#version").textContent = `MeshChat ${S.cfg.version}`;
   $("#about").textContent = `MeshChat ${S.cfg.version} · meshchat-server ${S.cfg.server_version} · ${S.cfg.zone}`;
   $("#signin-where").textContent = `Zone ${S.cfg.zone} on ${S.cfg.node}`;
-  if ("serviceWorker" in navigator && window.isSecureContext) {
-    navigator.serviceWorker.register("/meshchat/sw.js", { scope: "/meshchat/" }).catch(() => {});
-  }
+  document.querySelector(".help-window").textContent = String(S.cfg.window_size);
+  document.querySelector(".help-age").textContent = `${S.cfg.purge_min_age_days} days`;
   const call = store.get("call", null);
   let id = store.get("id", null);
   if (!id) {
@@ -77,21 +145,20 @@ function showSignIn() {
 }
 
 async function start(me) {
-  S.me = me;
-  // The call sign as a word of its own. AREDN node names usually start with
-  // the owner's call sign (kn6skp-hap, kn6skp-relay.local.mesh), so a call
-  // sign joined to - . / : or followed by ".name" is a host name, not a mention.
-  const escaped = me.call.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
-  mentionPattern = new RegExp("(^|[^A-Za-z0-9./:-])" + escaped + "(?![A-Za-z0-9-]|\\.[A-Za-z0-9])", "i");
+  S.me = { ...me, base: baseCall(me.call) };
   $("#signin").hidden = true;
   $("#app").hidden = false;
   $("#me-call").textContent = me.call;
   S.read = store.get("read", null);
+  if (S.read && typeof S.read.mentions !== "number") S.read.mentions = S.read.default;
   const saved = store.get("view", undefined);
   S.view = saved !== undefined ? saved : (S.cfg.default_channel || null);
-  S.sendChannel = S.view != null ? S.view : store.get("sendChannel", S.cfg.default_channel || "");
+  S.sendChannel = isChannel(S.view) ? S.view : store.get("sendChannel", S.cfg.default_channel || "");
   loadDraft();
-  await Promise.all([loadView(), loadUsers()]);
+  renderBanner();
+  const link = PERMALINK.exec(location.hash);
+  await Promise.all([link ? openPermalink(link[1]) : loadView(), loadUsers(), loadCallSigns()]);
+  render("keep"); // mark up @mentions of call signs now known
   await refreshChannels();
   live = new Live({
     params: () => ({ call_sign: S.me.call, id: S.me.id }),
@@ -103,7 +170,7 @@ async function start(me) {
   setInterval(tickClock, 1000);
   setInterval(refreshTimes, 30000);
   setInterval(refreshChannels, 60000);
-  route();
+  if (location.hash === "#status") route();
 }
 
 async function resync() {
@@ -121,32 +188,57 @@ function compare(a, b) {
 function addMessages(list) {
   for (const m of list) S.messages.set(m.seq, m);
   S.order = Array.from(S.messages.values()).sort(compare);
-  for (const m of list) S.latestSeq = Math.max(S.latestSeq, m.seq);
+  for (const m of list) {
+    S.latestSeq = Math.max(S.latestSeq, m.seq);
+    noteCallSign(m.call_sign, m.epoch);
+  }
 }
 
 function viewParams() {
+  if (S.view === MENTIONS) return { mention: S.me.call };
   return S.view == null ? {} : { channel: S.view };
 }
 
-async function loadView() {
+function inCurrentView(m) {
+  if (S.view == null) return true;
+  if (S.view === MENTIONS) return isMention(m);
+  return S.view === m.channel;
+}
+
+function resetList() {
   S.search = null;
-  $("#search-bar").hidden = true;
-  $("#search").value = "";
+  S.newerMore = false;
+  S.after = null;
+  S.pendingLive = [];
   S.messages.clear();
   S.order = [];
-  setTitle();
+  S.more = false;
+  S.newCount = 0;
+  $("#jump").hidden = true;
+  $("#search-bar").hidden = true;
+  $("#search").value = "";
+}
+
+async function loadView() {
+  const token = ++S.loadToken;
+  resetList();
+  S.targetSeq = null;
+  renderViewHead();
   try {
     const data = await api.get("/api/messages", { limit: 100, ...viewParams() });
+    if (token !== S.loadToken) return;
     clock.sync(data.server_time);
     S.latestSeq = Math.max(S.latestSeq, data.latest_seq);
     if (!S.read) {
-      S.read = { default: data.latest_seq, channels: {} }; // first visit: nothing is unread
+      // First visit: nothing is unread.
+      S.read = { default: data.latest_seq, channels: {}, mentions: data.latest_seq };
       store.set("read", S.read);
     }
     addMessages(data.messages);
     S.more = data.more;
     S.before = data.before;
   } catch (e) {
+    if (token !== S.loadToken) return;
     S.more = false;
     showError(e.message);
   }
@@ -154,8 +246,42 @@ async function loadView() {
   render("divider");
 }
 
+// A permalink's message with the history around it; newer messages load as
+// you scroll down, until the list meets the live end again.
+async function loadAround(m) {
+  const token = ++S.loadToken;
+  resetList();
+  renderViewHead();
+  try {
+    const params = viewParams();
+    const [older, newer] = await Promise.all([
+      api.get("/api/messages", { limit: 50, before: `${m.epoch}:${m.seq + 1}`, ...params }),
+      api.get("/api/messages", { limit: 50, after: `${m.epoch}:${m.seq}`, ...params }),
+    ]);
+    if (token !== S.loadToken) return;
+    S.latestSeq = Math.max(S.latestSeq, older.latest_seq);
+    if (!S.read) {
+      S.read = { default: older.latest_seq, channels: {}, mentions: older.latest_seq };
+      store.set("read", S.read);
+    }
+    addMessages(older.messages);
+    addMessages(newer.messages);
+    S.more = older.more;
+    S.before = older.before;
+    S.newerMore = newer.more;
+    S.after = newer.after || `${m.epoch}:${m.seq}`;
+  } catch (e) {
+    showError(e.message);
+  }
+  S.dividerMarks = null;
+  S.targetSeq = m.seq;
+  render("target");
+  if (S.newerMore) showJump();
+}
+
 async function loadOlder() {
   if (!S.more || S.loadingOlder) return;
+  const token = S.loadToken;
   S.loadingOlder = true;
   render("keep");
   try {
@@ -163,6 +289,7 @@ async function loadOlder() {
     const data = S.search
       ? await api.get("/api/search", { ...params, q: S.search.q, tz: tzOffset() })
       : await api.get("/api/messages", params);
+    if (token !== S.loadToken) return;
     addMessages(data.messages);
     S.more = data.more;
     S.before = data.before;
@@ -171,6 +298,29 @@ async function loadOlder() {
   } finally {
     S.loadingOlder = false;
     render("older");
+  }
+}
+
+async function loadNewer() {
+  if (!S.newerMore || S.loadingNewer) return;
+  const token = S.loadToken;
+  S.loadingNewer = true;
+  try {
+    const data = await api.get("/api/messages", { limit: 100, after: S.after, ...viewParams() });
+    if (token !== S.loadToken) return;
+    addMessages(data.messages);
+    S.newerMore = data.more;
+    if (data.after) S.after = data.after;
+    if (!S.newerMore) {
+      addMessages(S.pendingLive.filter(inCurrentView)); // arrived while we caught up
+      S.pendingLive = [];
+      $("#jump").hidden = true;
+    }
+  } catch (e) {
+    showError(e.message);
+  } finally {
+    S.loadingNewer = false;
+    render("keep");
   }
 }
 
@@ -183,55 +333,79 @@ function isMine(m) {
   return m.call_sign.toUpperCase() === S.me.call;
 }
 
-function isUnread(m, marks) {
-  return !isMine(m) && m.seq > readMark(m.channel, marks);
+// Mentions match on the call sign alone, as the server marks them up.
+function isMention(m) {
+  return (m.mentions || []).includes(S.me.base) && baseCall(m.call_sign) !== S.me.base;
 }
 
-function isMention(m) {
-  return !isMine(m) && mentionPattern.test(m.text);
+function isUnread(m, marks) {
+  if (isMine(m)) return false;
+  return m.seq > (S.view === MENTIONS ? marks.mentions : readMark(m.channel, marks));
 }
 
 function onLiveMessage(m) {
   if (S.messages.has(m.seq) && !S.search) return;
   S.latestSeq = Math.max(S.latestSeq, m.seq);
-  const channel = S.channels.get(m.channel) || { name: m.channel, count: 0, unread: 0, last_seq: 0 };
-  channel.count += 1;
-  channel.last_seq = m.seq;
-  if (m.channel) S.channels.set(m.channel, channel);
-  const inView = !S.search && (S.view == null || S.view === m.channel);
+  noteCallSign(m.call_sign, m.epoch);
+  let channel = S.channels.get(m.channel);
+  if (m.channel) {
+    if (!channel) {
+      channel = { name: m.channel, count: 0, unread: 0, last_seq: 0, archived: false };
+      S.channels.set(m.channel, channel);
+      renderSendChannels();
+    }
+    channel.count += 1;
+    channel.last_seq = m.seq;
+  }
+  const inView = !S.search && inCurrentView(m);
   const box = $("#messages");
   const atBottom = nearBottom(box);
-  if (inView && !(S.more && S.order.length && compare(m, S.order[0]) < 0)) addMessages([m]);
-  const seen = inView && atBottom && document.visibilityState === "visible";
+  const atLive = !S.newerMore;
+  if (inView) {
+    if (!atLive) S.pendingLive.push(m);
+    else if (!(S.more && S.order.length && compare(m, S.order[0]) < 0)) addMessages([m]);
+  }
+  const visible = document.visibilityState === "visible";
+  const seen = inView && atLive && atBottom && visible;
   const mine = isMine(m);
   if (!mine && !seen) {
     if (m.channel) channel.unread = (channel.unread || 0) + 1;
     else S.noneUnread += 1;
+    if (isMention(m)) S.mentionUnread.set(m.seq, m.channel);
   }
-  render(inView && (atBottom || mine) ? "bottom" : "keep");
+  render(inView && atLive && (atBottom || mine) ? "bottom" : "keep");
   if (seen) markRead();
   if (!mine) {
     alertFor(m);
-    if (inView && !atBottom) showJump();
-    if (inView && document.visibilityState === "visible") {
-      $("#announce").textContent = `${m.call_sign}: ${m.text.slice(0, 160)}`;
+    if (inView && (!atBottom || !atLive)) {
+      S.newCount += 1;
+      showJump();
     }
+    if (inView && visible) announce(`${m.call_sign}: ${m.text.slice(0, 160)}`);
   }
 }
 
 function markRead() {
-  if (!S.read || S.search) return;
+  if (!S.read || S.search || S.newerMore) return;
+  const latest = S.latestSeq;
   if (S.view == null) {
-    for (const name of S.channels.keys()) S.read.channels[name] = S.latestSeq;
-    S.read.channels[""] = S.latestSeq;
-    S.read.default = S.latestSeq;
+    for (const name of S.channels.keys()) S.read.channels[name] = latest;
+    S.read.channels[""] = latest;
+    S.read.default = latest;
+    S.read.mentions = latest;
     for (const channel of S.channels.values()) channel.unread = 0;
     S.noneUnread = 0;
+    S.mentionUnread.clear();
+  } else if (S.view === MENTIONS) {
+    S.read.mentions = latest;
+    S.mentionUnread.clear();
   } else {
-    S.read.channels[S.view] = S.latestSeq;
+    S.read.channels[S.view] = latest;
     const channel = S.channels.get(S.view);
     if (channel) channel.unread = 0;
+    for (const [seq, name] of S.mentionUnread) if (name === S.view) S.mentionUnread.delete(seq);
   }
+  S.newCount = 0;
   store.set("read", S.read);
   renderChannels();
   setTitle();
@@ -240,14 +414,33 @@ function markRead() {
 async function refreshChannels() {
   if (!S.read) return;
   try {
-    const data = await api.post("/api/channels", { read: S.read });
+    const data = await api.post("/api/channels", {
+      read: S.read, mentions: { call: S.me.call, after: S.read.mentions },
+    });
     S.channels = new Map(data.channels.map((c) => [c.name, c]));
+    S.archivedKey = (data.archived || []).join("\n");
     S.noneUnread = data.none_unread || 0;
+    S.mentionUnread = new Map((data.mentions_unread || []).map((u) => [u.seq, u.channel]));
     S.latestSeq = Math.max(S.latestSeq, data.latest_seq);
     renderChannels();
     renderSendChannels();
-    setTitle();
+    renderViewHead();
   } catch { /* the next refresh will try again */ }
+}
+
+async function loadCallSigns() {
+  try {
+    const data = await api.get("/api/callsigns");
+    S.callSigns = data.call_signs;
+    S.knownCalls = new Set(S.callSigns.map((c) => baseCall(c.call_sign)));
+  } catch { /* suggestions fall back to active users */ }
+}
+
+function noteCallSign(call, epoch) {
+  const base = baseCall(call);
+  if (!call || S.knownCalls.has(base)) return;
+  S.knownCalls.add(base);
+  S.callSigns.unshift({ call_sign: call, epoch });
 }
 
 // -- events from the server --------------------------------------------------------
@@ -257,6 +450,7 @@ function onEvent(name, data) {
   else if (name === "users") {
     clock.sync(data.server_time);
     S.users = data.users || [];
+    for (const u of S.users) S.knownCalls.add(baseCall(u.call_sign));
     renderUsers();
   } else if (name === "status") {
     S.status = data;
@@ -269,13 +463,26 @@ function onEvent(name, data) {
       renderSyncPill();
     }
   } else if (name === "ping") clock.sync(data.server_time);
+  else if (name === "banner") {
+    if (!S.banner || S.banner.epoch !== data.epoch || S.banner.text !== data.text) {
+      S.banner = data;
+      renderBanner();
+    }
+  } else if (name === "channels") {
+    if (data.purged != null) {
+      if (S.view == null || S.view === MENTIONS || S.view === data.purged) loadView();
+      refreshChannels();
+    } else if ((data.archived || []).join("\n") !== S.archivedKey) refreshChannels();
+  }
 }
 
 function showMode(mode) {
   const labels = { live: "Live", polling: "Polling", offline: "Offline", connecting: "Connecting" };
+  const tips = { live: "Live: new messages appear at once.", polling: "Polling: live updates are unavailable, so the page checks every 15 s.",
+                 offline: "Offline: the server can't be reached; retrying.", connecting: "Connecting to the server…" };
   $("#conn").className = "conn " + mode;
   $("#conn-text").textContent = labels[mode] || mode;
-  $("#conn").title = mode === "polling" ? "Live updates unavailable; checking every 15 s" : labels[mode];
+  $("#conn").dataset.tip = tips[mode] || "";
 }
 
 function tickClock() {
@@ -287,27 +494,11 @@ function tickClock() {
 const sound = new Audio("/meshchat/alert.mp3");
 let lastSound = 0;
 
-function notificationsAvailable() {
-  return "Notification" in window && window.isSecureContext;
-}
-
-function alertFor(m) {
-  const mention = isMention(m);
+function alertFor() {
   if (S.settings.sound && Date.now() - lastSound > 2000) {
     lastSound = Date.now();
     sound.currentTime = 0;
     sound.play().catch(() => {});
-  }
-  const wanted = S.settings.notify === "all" || (S.settings.notify === "mentions" && mention);
-  if (wanted && notificationsAvailable() && Notification.permission === "granted"
-      && (document.visibilityState !== "visible" || !document.hasFocus())) {
-    const where = m.channel ? ` in #${m.channel}` : "";
-    const note = new Notification(`${m.call_sign}${where}${mention ? " mentioned you" : ""}`,
-                                  { body: m.text.slice(0, 200), tag: "meshchat-" + m.seq, icon: "/meshchat/icon-192.png" });
-    note.onclick = () => {
-      window.focus();
-      switchView(m.channel || null);
-    };
   }
 }
 
@@ -317,9 +508,11 @@ function nearBottom(box) {
   return box.scrollHeight - box.scrollTop - box.clientHeight < 80;
 }
 
+const SCROLL_PRIORITY = ["bottom", "older", "divider", "target"];
+
 function render(scroll) {
   if (renderQueued) {
-    if (scroll === "bottom" || scroll === "older" || scroll === "divider") renderQueued = scroll;
+    if (SCROLL_PRIORITY.includes(scroll)) renderQueued = scroll;
     return;
   }
   renderQueued = scroll;
@@ -332,20 +525,28 @@ function render(scroll) {
   });
 }
 
+function emptyText() {
+  if (S.search) return "No messages match.";
+  if (S.view === MENTIONS) return `No one has mentioned @${S.me.call} yet.`;
+  return `No messages${S.view == null ? "" : " in #" + S.view} yet.`;
+}
+
 function renderList(scroll) {
   const box = $("#messages");
   const wasBottom = nearBottom(box);
   const oldHeight = box.scrollHeight;
   const oldTop = box.scrollTop;
   const frag = document.createDocumentFragment();
-  const where = S.view == null ? "" : ` in #${S.view}`;
+  const where = isChannel(S.view) ? ` in #${S.view}` : "";
   if (S.more) {
     frag.append(h("div", { class: "history-edge" }, S.loadingOlder ? "Loading older messages…" : "Scroll up for older messages"));
   } else if (S.order.length) {
-    frag.append(h("div", { class: "history-edge" }, S.search ? "No older results" : `Start of history${where}`));
+    frag.append(h("div", { class: "history-edge" }, S.search ? "No older results"
+      : S.view === MENTIONS ? "No older mentions" : `Start of history${where}`));
   } else {
-    frag.append(h("p", { class: "empty" }, S.search ? "No messages match." : `No messages${where} yet.`));
+    frag.append(h("p", { class: "empty" }, emptyText()));
   }
+  const crossChannel = S.view == null || S.view === MENTIONS;
   let prev = null;
   let group = null;
   let dividerPlaced = Boolean(S.search) || !S.dividerMarks;
@@ -361,12 +562,15 @@ function renderList(scroll) {
       fresh = true;
     }
     if (fresh || prev.call_sign !== m.call_sign || prev.node !== m.node || m.epoch - prev.epoch > GROUP_GAP
-        || (S.view == null && prev.channel !== m.channel)) {
-      group = groupElement(m);
+        || (crossChannel && prev.channel !== m.channel)) {
+      group = groupElement(m, crossChannel);
       frag.append(group);
     }
     group.append(lineElement(m, group.childElementCount > 1));
     prev = m;
+  }
+  if (S.newerMore) {
+    frag.append(h("div", { class: "history-edge" }, S.loadingNewer ? "Loading newer messages…" : "Scroll down for newer messages"));
   }
   box.replaceChildren(frag);
   if (scroll === "older") box.scrollTop = box.scrollHeight - oldHeight + oldTop;
@@ -374,78 +578,196 @@ function renderList(scroll) {
     const divider = $("#unread-divider");
     if (divider) divider.scrollIntoView({ block: "center" });
     else box.scrollTop = box.scrollHeight;
-  } else if (scroll === "bottom" || (scroll !== "top" && wasBottom)) box.scrollTop = box.scrollHeight;
+  } else if (scroll === "target") {
+    const target = box.querySelector(".line.target");
+    if (target) target.scrollIntoView({ block: "center" });
+  } else if (scroll === "bottom" || (scroll !== "top" && wasBottom && !S.newerMore)) box.scrollTop = box.scrollHeight;
   else box.scrollTop = oldTop;
-  if (nearBottom(box)) {
+  if (nearBottom(box) && !S.newerMore) {
     $("#jump").hidden = true;
     // Everything fits or we are at the end: no scroll event will come, so
     // the newest messages count as seen now.
-    if (S.me && document.visibilityState === "visible") markRead();
+    if (S.me && document.visibilityState === "visible" && scroll !== "target") markRead();
   }
 }
 
-function timeElement(epoch, className, text) {
-  return h("time", { class: className, datetime: isoDate(epoch), title: exact(epoch), "data-epoch": epoch }, text);
+// display: "clock" for the time of day only (later lines of a group).
+function timeText(epoch, display) {
+  if (S.settings.timeDisplay === "relative") return relative(epoch);
+  return display === "clock" ? timeOfDay(epoch) : actualTime(epoch);
 }
 
-function groupElement(m) {
+// Hovering a time shows the other format, then the exact time.
+function timeTip(el) {
+  const epoch = Number(el.dataset.epoch);
+  const other = S.settings.timeDisplay === "relative" ? actualTime(epoch) : relative(epoch);
+  return `${other} · ${exact(epoch)}`;
+}
+
+// A time that follows the Time display setting (text omitted) or shows ``text``.
+function timeElement(epoch, className, display, text) {
+  return h("time", { class: className, datetime: isoDate(epoch), "data-epoch": epoch, "data-tip-fn": "time",
+                     "data-auto": text == null ? display || "full" : null },
+           text == null ? timeText(epoch, display) : text);
+}
+
+function nodeElement(node, url, tip) {
+  return url ? h("a", { class: "node", href: url, target: "_blank", rel: "noopener noreferrer", "data-tip": tip }, node)
+             : h("span", { class: "node" }, node);
+}
+
+function groupElement(m, crossChannel) {
   const head = h("div", { class: "group-head" },
-    h("span", { class: "call" }, m.call_sign),
-    m.node_url ? h("a", { class: "node", href: m.node_url, target: "_blank", rel: "noopener noreferrer" }, m.node)
-               : h("span", { class: "node" }, m.node),
-    S.view == null && m.channel ? h("span", { class: "chan-tag" }, "#" + m.channel) : null,
-    timeElement(m.epoch, "time rel", relative(m.epoch)));
+    h("button", { type: "button", class: "call", "aria-haspopup": "menu", "aria-expanded": "false",
+                  onclick: (event) => openCallMenu(event.currentTarget, m.call_sign) }, m.call_sign),
+    nodeElement(m.node, m.node_url, "The node it was sent from; opens that node's page."),
+    crossChannel && m.channel ? h("span", { class: "chan-tag" }, "#" + m.channel) : null,
+    timeElement(m.epoch, "time"));
   return h("section", { class: "group" + (isMine(m) ? " mine" : "") }, head);
 }
 
+function decorateMentions(el) {
+  for (const at of el.querySelectorAll(".at")) {
+    const call = at.dataset.call;
+    if (call === S.me.base) at.classList.add("me");
+    else if (S.knownCalls.has(call)) at.classList.add("known");
+  }
+}
+
 function lineElement(m, later) {
-  const line = h("div", { class: "line" + (isMention(m) ? " mention" : ""), "data-seq": m.seq });
-  line.innerHTML = m.html; // escaped and linked by the server (render.py)
-  if (later) line.append(timeElement(m.epoch, "line-time", timeOfDay(m.epoch)));
+  const classes = ["line"];
+  if (isMention(m)) classes.push("mention");
+  if (m.seq === S.targetSeq) classes.push("target");
+  const line = h("div", { class: classes.join(" "), "data-seq": m.seq, "data-id": m.id, tabindex: "-1" });
+  const text = h("div", { class: "text" });
+  text.innerHTML = m.html; // escaped and marked up by the server (render.py)
+  decorateMentions(text);
+  line.append(text);
+  if (later) line.append(timeElement(m.epoch, "line-time", "clock"));
+  line.append(h("div", { class: "line-actions" },
+    h("button", { type: "button", class: "icon-btn tiny", "aria-label": "Copy link to this message",
+                  "data-tip": "Copy a link to this message.", onclick: (event) => copyLink(m, event.currentTarget) },
+      icon(ICON_LINK))));
   return line;
 }
 
 function refreshTimes() {
-  for (const el of document.querySelectorAll("time.rel")) el.textContent = relative(Number(el.dataset.epoch));
-  for (const el of document.querySelectorAll("time[data-epoch]")) el.title = exact(Number(el.dataset.epoch));
+  for (const el of document.querySelectorAll("time[data-auto]")) {
+    el.textContent = timeText(Number(el.dataset.epoch), el.dataset.auto);
+  }
   renderUsers();
 }
 
-function channelButton(name, label, unread, count, current) {
-  return h("li", {},
-    h("button", { type: "button", "aria-current": current ? "true" : "false", onclick: () => switchView(name) },
-      h("span", { class: "hash", "aria-hidden": "true" }, name == null ? "∗" : "#"),
-      h("span", { class: "ch-name" }, label),
-      unread ? h("span", { class: "unread", "aria-label": `${unread} unread` }, unread > 99 ? "99+" : String(unread)) : null,
-      !unread && count != null ? h("span", { class: "ch-count", "aria-label": `${count} messages` }, String(count)) : null));
-}
+// -- channel list ------------------------------------------------------------------
 
 function totalUnread() {
   let total = S.noneUnread;
-  for (const c of S.channels.values()) total += c.unread || 0;
+  for (const c of S.channels.values()) if (!c.archived) total += c.unread || 0;
   return total;
 }
 
+function unreadBadge(count, label) {
+  return count ? h("span", { class: "unread", "aria-label": `${count} ${label}` }, count > 99 ? "99+" : String(count)) : null;
+}
+
+function viewItem(view, label, mark, unread, unreadLabel, tip) {
+  return h("li", {},
+    h("button", { type: "button", class: "ch-main", "aria-current": S.view === view ? "true" : "false",
+                  "data-tip": tip, onclick: () => switchView(view) },
+      h("span", { class: "hash", "aria-hidden": "true" }, mark),
+      h("span", { class: "ch-name" }, label),
+      unreadBadge(unread, unreadLabel)));
+}
+
+function channelItem(c) {
+  const fav = S.favorites.includes(c.name); // an archived pinned channel stays under Pinned, so it is labeled
+  return h("li", { class: c.archived ? "archived" : "" },
+    h("button", { type: "button", class: "ch-main", "aria-current": S.view === c.name ? "true" : "false",
+                  "data-tip": c.archived ? "Archived on this server; a new message brings it back." : null,
+                  onclick: () => switchView(c.name) },
+      h("span", { class: "hash", "aria-hidden": "true" }, "#"),
+      h("span", { class: "ch-name" }, c.name),
+      c.archived && fav ? h("span", { class: "ch-flag" }, "archived") : null,
+      unreadBadge(c.archived ? 0 : c.unread, "unread"),
+      !c.unread || c.archived ? h("span", { class: "ch-count", "aria-label": `${c.count} messages` }, String(c.count)) : null),
+    h("button", { type: "button", class: "star" + (fav ? " on" : ""), "aria-pressed": fav ? "true" : "false",
+                  "aria-label": `Pin #${c.name} to the top`, "data-tip": fav ? "Pinned to the top (in this browser)." : "Pin to the top (in this browser).",
+                  onclick: () => toggleFavorite(c.name) }, icon(ICON_STAR)));
+}
+
 function renderChannels() {
+  if (!S.me) return;
   const list = $("#channel-list");
-  const items = [channelButton(null, "Everything", totalUnread(), null, S.view == null)];
-  for (const c of Array.from(S.channels.values()).sort((a, b) => a.name.localeCompare(b.name))) {
-    items.push(channelButton(c.name, c.name, c.unread, c.count, S.view === c.name));
-  }
+  const all = Array.from(S.channels.values()).sort((a, b) => a.name.localeCompare(b.name));
+  const shown = (c) => !c.archived || S.showArchived || c.name === S.view;
+  const favorites = all.filter((c) => S.favorites.includes(c.name) && shown(c));
+  const rest = all.filter((c) => !S.favorites.includes(c.name) && !c.archived);
+  const archived = all.filter((c) => !S.favorites.includes(c.name) && c.archived && shown(c));
+  const items = [
+    viewItem(null, "Everything", "∗", totalUnread(), "unread", "Every message from every channel, archived ones included."),
+    viewItem(MENTIONS, "Mentions", "@", S.mentionUnread.size, "unread mentions",
+             `Messages that mention @${S.me.call}, from every channel and the whole history.`),
+  ];
+  S.navOrder = [null, MENTIONS];
+  const section = (title, channels) => {
+    if (!channels.length) return;
+    items.push(h("li", { class: "ch-section", role: "presentation" }, title));
+    for (const c of channels) {
+      items.push(channelItem(c));
+      S.navOrder.push(c.name);
+    }
+  };
+  section("Pinned", favorites);
+  section("Channels", rest);
+  section("Archived", archived);
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = focused ? [focused.className, focused.parentNode && focused.parentNode.textContent] : null;
   list.replaceChildren(...items);
+  if (focusKey) {
+    for (const button of list.querySelectorAll("button")) {
+      if (button.className === focusKey[0] && button.parentNode.textContent === focusKey[1]) {
+        button.focus();
+        break;
+      }
+    }
+  }
+  const archivedCount = all.filter((c) => c.archived).length;
+  $("#show-archived-row").hidden = !archivedCount;
+  $("#show-archived").checked = S.showArchived;
+  $("#show-archived-label").textContent = `Show archived (${archivedCount})`;
+  const badge = totalUnread();
+  $("#nav-badge").textContent = badge ? (badge > 99 ? "99+" : String(badge)) : "";
+}
+
+function toggleFavorite(name) {
+  const fav = S.favorites.includes(name);
+  S.favorites = fav ? S.favorites.filter((n) => n !== name) : [...S.favorites, name];
+  store.set("favorites", S.favorites);
+  renderChannels();
+  toast(fav ? `#${name} unpinned` : `#${name} pinned to the top`);
 }
 
 function setTitle() {
   const unread = totalUnread();
-  const name = S.view == null ? "Everything" : "#" + S.view;
-  $("#view-title").textContent = name;
   document.title = (unread ? `(${unread}) ` : "") + `MeshChat · ${S.cfg ? S.cfg.zone : ""}`;
+}
+
+function renderViewHead() {
+  const title = S.view == null ? "Everything" : S.view === MENTIONS ? "Mentions" : "#" + S.view;
+  $("#view-title").textContent = title;
+  const channel = isChannel(S.view) ? S.channels.get(S.view) : null;
+  $("#view-archived").hidden = !(channel && channel.archived);
+  $("#channel-menu").hidden = !isChannel(S.view);
+  $("#channel-menu").setAttribute("aria-label", isChannel(S.view) ? `#${S.view} options` : "Channel options");
+  $("#checkin").hidden = !(S.cfg.nets_channel && S.view === S.cfg.nets_channel);
+  setTitle();
 }
 
 function renderSendChannels() {
   const select = $("#send-channel");
-  const names = Array.from(S.channels.keys()).sort((a, b) => a.localeCompare(b));
-  if (S.sendChannel && !names.includes(S.sendChannel)) names.push(S.sendChannel);
+  const names = Array.from(S.channels.values()).filter((c) => !c.archived || c.name === S.sendChannel)
+    .map((c) => c.name).sort((a, b) => a.localeCompare(b));
+  if (S.sendChannel && S.sendChannel !== NEW_CHANNEL && !names.includes(S.sendChannel)) names.push(S.sendChannel);
   select.replaceChildren(
     h("option", { value: "" }, "No channel (Everything)"),
     ...names.map((n) => h("option", { value: n }, "#" + n)),
@@ -453,21 +775,69 @@ function renderSendChannels() {
   select.value = S.sendChannel;
 }
 
+function openChannelMenu() {
+  const name = S.view;
+  const channel = S.channels.get(name) || { archived: false };
+  const fav = S.favorites.includes(name);
+  const admin = S.admin;
+  openMenu($("#channel-menu"), [
+    { label: fav ? "Unpin from the top" : "Pin to the top", onSelect: () => toggleFavorite(name) },
+    admin.active ? { label: channel.archived ? `Unarchive #${name}` : `Archive #${name}`,
+                     onSelect: () => setArchived(name, !channel.archived) } : null,
+    admin.active ? { label: "Purge old messages…", danger: true, onSelect: () => openPurge(name) } : null,
+    admin.allowed && !admin.active ? { label: "Admin sign-in…", onSelect: () => openSettings(true) } : null,
+  ], `#${name} options`);
+}
+
+// -- users ---------------------------------------------------------------------------
+
+function activeUsers() {
+  const now = clock.now();
+  return S.users.filter((u) => now - u.epoch <= (S.cfg ? S.cfg.active_seconds : 240));
+}
+
 function renderUsers() {
   const now = clock.now();
-  const active = S.users.filter((u) => now - u.epoch <= (S.cfg ? S.cfg.active_seconds : 240));
+  const active = activeUsers();
   $("#users-count").textContent = String(active.length);
   $("#users-badge").textContent = active.length ? String(active.length) : "";
-  $("#user-list").replaceChildren(...active.map((u) => {
+  const list = $("#user-list");
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.call : null;
+  list.replaceChildren(...active.map((u) => {
     const idle = now - u.epoch > (S.cfg ? S.cfg.idle_seconds : 120);
     return h("li", { class: idle ? "idle" : "" },
       h("div", { class: "u-top" },
-        h("span", { class: "u-call" }, u.call_sign),
-        timeElement(u.epoch, "u-age", idle ? "idle" : relative(u.epoch))),
-      u.node_url ? h("a", { class: "node", href: u.node_url, target: "_blank", rel: "noopener noreferrer" }, u.node)
-                 : h("span", { class: "node" }, u.node));
+        h("button", { type: "button", class: "u-call", "aria-haspopup": "menu", "aria-expanded": "false",
+                      "data-call": u.call_sign,
+                      "data-tip": idle ? "Idle: last seen 2 to 4 minutes ago." : "Active: seen in the last 2 minutes.",
+                      onclick: (event) => openCallMenu(event.currentTarget, u.call_sign) },
+          h("span", { class: "presence " + (idle ? "idle" : "active"), "aria-hidden": "true" }),
+          u.call_sign,
+          h("span", { class: "sr-only" }, idle ? " (idle)" : " (active)")),
+        h("span", { class: "u-age" }, idle ? "idle" : relative(u.epoch))),
+      nodeElement(u.node, u.node_url, "The node this station is on; opens that node's page."));
   }));
+  if (focused) {
+    const again = Array.from(list.querySelectorAll(".u-call")).find((b) => b.dataset.call === focused);
+    if (again) again.focus();
+  }
 }
+
+function openCallMenu(anchor, call) {
+  openMenu(anchor, [
+    { label: `Show only posts from ${call}`, onSelect: () => filterTo(call) },
+    { label: `Mention @${call}`, onSelect: () => insertMention(call) },
+  ], call);
+}
+
+function filterTo(call) {
+  closeDrawers();
+  if (!$("#status").hidden) leaveStatus();
+  $("#search").value = `from:${call}`;
+  runSearch(`from:${call}`);
+}
+
+// -- sync indicator and jumping ----------------------------------------------------
 
 function renderSyncPill() {
   const pill = $("#sync-pill");
@@ -491,7 +861,35 @@ function renderSyncPill() {
 }
 
 function showJump() {
+  $("#jump-text").textContent = S.newerMore ? "Jump to latest" : "New messages";
   $("#jump").hidden = false;
+}
+
+function flash(el) {
+  el.classList.remove("flash");
+  void el.offsetWidth; // restart the animation
+  el.classList.add("flash");
+}
+
+// "New messages ↓" goes to the first one you haven't seen, not the bottom.
+function jump() {
+  const box = $("#messages");
+  $("#jump").hidden = true;
+  S.newCount = 0;
+  if (S.newerMore) {
+    loadView();
+    return;
+  }
+  const first = S.order.find((m) => isUnread(m, S.read));
+  const el = first && box.querySelector(`.line[data-seq="${first.seq}"]`);
+  if (el) {
+    el.scrollIntoView({ block: "start" });
+    box.scrollTop -= 40;
+    flash(el);
+  } else {
+    box.scrollTop = box.scrollHeight;
+    markRead();
+  }
 }
 
 function showError(message) {
@@ -502,14 +900,25 @@ function showError(message) {
 
 function switchView(name) {
   closeDrawers();
-  if (location.hash === "#status") history.replaceState(null, "", location.pathname);
+  closeMenu(false);
+  if (location.hash) history.replaceState(null, "", location.pathname);
   route();
   S.view = name;
   store.set("view", name);
-  S.sendChannel = name == null ? S.sendChannel : name;
+  if (isChannel(name)) S.sendChannel = name;
   renderSendChannels();
   loadDraft();
   loadView();
+  renderChannels();
+}
+
+function stepChannel(step) {
+  const index = S.navOrder.indexOf(S.view);
+  const next = S.navOrder[Math.min(Math.max(index + step, 0), S.navOrder.length - 1)];
+  if (index === -1 || next !== S.view) {
+    switchView(next === undefined ? null : next);
+    announce(next == null ? "Everything" : next === MENTIONS ? "Mentions" : "#" + next);
+  }
 }
 
 function tzOffset() {
@@ -522,20 +931,24 @@ async function runSearch(q) {
     if (S.search) loadView();
     return;
   }
+  const token = ++S.loadToken;
   S.search = { q };
+  S.newerMore = false;
+  S.targetSeq = null;
   try {
     const data = await api.get("/api/search", { q, tz: tzOffset(), limit: 100, ...viewParams() });
-    if (!S.search || S.search.q !== q) return;
+    if (token !== S.loadToken) return;
     S.messages.clear();
     addMessages(data.messages);
     S.more = data.more;
     S.before = data.before;
     const count = data.messages.length + (data.more ? "+" : "");
-    $("#search-summary").textContent = `${count} result${data.messages.length === 1 && !data.more ? "" : "s"} for “${q}”`
-      + (S.view == null ? "" : ` in #${S.view}`);
+    const scope = S.view == null ? "" : S.view === MENTIONS ? " in your mentions" : ` in #${S.view}`;
+    $("#search-summary").textContent = `${count} result${data.messages.length === 1 && !data.more ? "" : "s"} for “${q}”${scope}`;
     $("#search-bar").hidden = false;
     render("bottom");
   } catch (e) {
+    if (token !== S.loadToken) return;
     $("#search-summary").textContent = e.message;
     $("#search-bar").hidden = false;
   }
@@ -560,6 +973,41 @@ function route() {
   }
 }
 
+function leaveStatus() {
+  history.pushState(null, "", location.pathname);
+  route();
+}
+
+async function openPermalink(id) {
+  const shown = S.order.find((m) => m.id === id);
+  if (shown && !S.search) {
+    S.targetSeq = shown.seq;
+    render("target");
+    return;
+  }
+  try {
+    const data = await api.get("/api/message", { id });
+    const m = data.message;
+    if (!(S.view == null || S.view === m.channel)) {
+      S.view = m.channel || null;
+      store.set("view", S.view);
+      if (isChannel(S.view)) S.sendChannel = S.view;
+      renderSendChannels();
+      loadDraft();
+    }
+    await loadAround(m);
+  } catch (e) {
+    toast(e.status === 404 ? "That message isn't on this server." : e.message);
+    if (!S.order.length) await loadView();
+  }
+}
+
+function onHashChange() {
+  route();
+  const link = PERMALINK.exec(location.hash);
+  if (link && S.me) openPermalink(link[1]);
+}
+
 // -- status page --------------------------------------------------------------------------
 
 let statusTimer = null;
@@ -582,6 +1030,10 @@ function card(label, big, sub, kind) {
     sub ? h("div", { class: "sub" }, sub) : null);
 }
 
+function stamp(epoch) {
+  return `${dayLabel(epoch)} ${timeOfDay(epoch)}`;
+}
+
 function renderStatus(s) {
   const d = s.discovery || {};
   const syncKind = !s.peers ? "" : s.in_sync === s.peers ? "ok" : s.in_sync ? "warn" : "bad";
@@ -593,7 +1045,8 @@ function renderStatus(s) {
     card("Peers", s.peers ? `In sync with ${s.in_sync} of ${s.peers}` : "No peers", "Same messages_version as this server", syncKind),
     discovery,
     card("Messages", s.messages_stored.toLocaleString(), `${s.window_size} in the sync window · version ${s.version} · search: ${s.search}`),
-    card("This server", s.node, `${s.zone} · ${s.platform} · MeshChat ${s.app_version} · up since ${dayLabel(s.started)} ${timeOfDay(s.started)} · ${s.stream_clients} live`));
+    card("This server", s.node, `${s.zone} · ${s.platform} · MeshChat ${s.app_version} · up since ${stamp(s.started)}`
+         + ` · ${s.stream_clients} live · you connect from ${s.client_address}`));
 
   const peers = s.peer_list || [];
   $("#peer-table").replaceChildren(
@@ -602,8 +1055,8 @@ function renderStatus(s) {
       h("td", {}, h("a", { href: `http://${p.host}:${p.port}/meshchat`, target: "_blank", rel: "noopener noreferrer" }, `${p.node}:${p.port}`)),
       h("td", {}, p.platform),
       h("td", {}, p.version_match == null ? "—" : h("span", { class: "tag " + (p.version_match ? "ok" : "warn") }, p.version_match ? "match" : "differs")),
-      h("td", {}, p.last_sync ? timeElement(p.last_sync, "", relative(p.last_sync)) : "never"),
-      h("td", {}, p.error ? h("span", { class: "tag bad", title: p.error }, "error") : h("span", { class: "tag ok" }, "ok"),
+      h("td", {}, p.last_sync ? timeElement(p.last_sync, "", null, relative(p.last_sync)) : "never"),
+      h("td", {}, p.error ? h("span", { class: "tag bad" }, "error") : h("span", { class: "tag ok" }, "ok"),
         p.error ? " " + p.error : "")))
       : h("tr", {}, h("td", { colspan: "5" }, "No peers in this zone."))));
 
@@ -611,11 +1064,11 @@ function renderStatus(s) {
   $("#sync-table").replaceChildren(
     h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Node"), h("th", { scope: "col" }, "Last good sync"))),
     h("tbody", {}, s.sync_status.length ? s.sync_status.map((r) => h("tr", {}, h("td", {}, r.node),
-      h("td", {}, timeElement(r.epoch, "", `${dayLabel(r.epoch)} ${timeOfDay(r.epoch)}`))))
+      h("td", {}, timeElement(r.epoch, "", null, stamp(r.epoch)))))
       : h("tr", {}, h("td", { colspan: "2" }, "Not synced with anyone yet."))));
 
   $("#event-log").replaceChildren(...(s.events.length ? s.events : [{ epoch: s.server_time, level: "info", text: "Nothing has happened yet." }])
-    .map((e) => h("li", { class: e.level }, timeElement(e.epoch, "", timeOfDay(e.epoch)), h("span", {}, e.text))));
+    .map((e) => h("li", { class: e.level }, timeElement(e.epoch, "", null, timeOfDay(e.epoch)), h("span", {}, e.text))));
 }
 
 // -- composer ---------------------------------------------------------------------------------
@@ -647,7 +1100,12 @@ function updateComposer() {
   const count = $("#count");
   count.textContent = `${length}/${max}`;
   count.classList.toggle("over", length > max);
+  count.setAttribute("aria-label", `${length} of ${max} characters`);
   $("#send").disabled = !area.value.trim() || length > max;
+}
+
+function postMessage(text, channel, id) {
+  return api.post("/api/send", { message: text, channel, call_sign: S.me.call, client_id: S.me.id, id });
 }
 
 let pendingId = null;
@@ -667,10 +1125,11 @@ async function send(event) {
     }
   }
   showError("");
+  closeSuggest();
   $("#send").disabled = true;
-  pendingId = pendingId || randomId(8, "0123456789abcdef");
+  pendingId = pendingId || randomId(8, HEX);
   try {
-    const data = await api.post("/api/send", { message: text, channel, call_sign: S.me.call, client_id: S.me.id, id: pendingId });
+    const data = await postMessage(text, channel, pendingId);
     pendingId = null;
     area.value = "";
     saveDraft();
@@ -680,7 +1139,8 @@ async function send(event) {
       S.sendChannel = channel;
       store.set("sendChannel", channel);
     }
-    if (S.view != null && S.view !== channel) switchView(channel || null);
+    if (isChannel(S.view) && S.view !== channel) switchView(channel || null);
+    else if (S.newerMore) loadView();
     else onLiveMessage(data.message);
     renderSendChannels();
   } catch (e) {
@@ -692,29 +1152,321 @@ async function send(event) {
   }
 }
 
+function insertMention(call) {
+  closeDrawers();
+  if (!$("#status").hidden) leaveStatus();
+  const area = $("#message");
+  const focused = document.activeElement === area;
+  const start = focused ? area.selectionStart : area.value.length;
+  const end = focused ? area.selectionEnd : area.value.length;
+  const before = area.value.slice(0, start);
+  const text = (before && !/\s$/.test(before) ? " " : "") + `@${call} `;
+  area.value = before + text + area.value.slice(end);
+  area.focus();
+  area.selectionStart = area.selectionEnd = before.length + text.length;
+  updateComposer();
+  saveDraft();
+}
+
+// @ suggestions: active users first, then everyone who has posted.
+const suggest = { open: false, items: [], active: 0, start: 0 };
+const MENTION_BEFORE = /(^|[^A-Za-z0-9_@./:-])@([A-Za-z0-9/-]{0,32})$/;
+
+function candidates(prefix) {
+  const seen = new Set([S.me.call]);
+  const out = [];
+  const add = (call, presence) => {
+    const upper = call.toUpperCase();
+    if (seen.has(upper) || !(upper.startsWith(prefix) || baseCall(call).startsWith(prefix))) return;
+    seen.add(upper);
+    out.push({ call, presence });
+  };
+  const now = clock.now();
+  for (const u of activeUsers()) add(u.call_sign, now - u.epoch > S.cfg.idle_seconds ? "idle" : "active");
+  for (const c of S.callSigns) {
+    if (out.length >= 8) break;
+    add(c.call_sign, null);
+  }
+  return out.slice(0, 8);
+}
+
+function updateSuggest() {
+  const area = $("#message");
+  if (area.selectionStart !== area.selectionEnd || document.activeElement !== area) {
+    closeSuggest();
+    return;
+  }
+  const m = MENTION_BEFORE.exec(area.value.slice(0, area.selectionStart));
+  const items = m ? candidates(m[2].toUpperCase()) : [];
+  if (!items.length) {
+    closeSuggest();
+    return;
+  }
+  const wasOpen = suggest.open;
+  suggest.items = items;
+  suggest.start = area.selectionStart - m[2].length - 1;
+  suggest.active = Math.min(suggest.active, items.length - 1);
+  suggest.open = true;
+  renderSuggest();
+  if (!wasOpen) announce(`${items.length} call sign suggestion${items.length === 1 ? "" : "s"}; up and down to choose, Enter to insert.`);
+}
+
+function renderSuggest() {
+  const list = $("#suggest");
+  list.replaceChildren(...suggest.items.map((item, i) => h("li", {
+    id: "suggest-" + i, role: "option", "aria-selected": i === suggest.active ? "true" : "false",
+    onpointerdown: (event) => {
+      event.preventDefault(); // keep the focus in the message box
+      acceptSuggest(i);
+    },
+  }, h("span", { class: "presence " + (item.presence || "none"), "aria-hidden": "true" }), item.call,
+     item.presence ? h("span", { class: "s-note" }, item.presence) : null)));
+  list.hidden = false;
+  $("#message").setAttribute("aria-activedescendant", "suggest-" + suggest.active);
+}
+
+function closeSuggest() {
+  if (!suggest.open) return false;
+  suggest.open = false;
+  suggest.active = 0;
+  $("#suggest").hidden = true;
+  $("#message").removeAttribute("aria-activedescendant");
+  return true;
+}
+
+function acceptSuggest(index) {
+  const area = $("#message");
+  const item = suggest.items[index];
+  if (!item) return;
+  const caret = area.selectionStart;
+  const text = `@${item.call} `;
+  area.value = area.value.slice(0, suggest.start) + text + area.value.slice(caret);
+  area.selectionStart = area.selectionEnd = suggest.start + text.length;
+  closeSuggest();
+  updateComposer();
+  saveDraft();
+}
+
+function openCheckin() {
+  const dialog = $("#checkin-dialog");
+  $("#checkin-text").textContent = `“${S.me.call} checking in”`;
+  $("#checkin-channel").textContent = "#" + S.cfg.nets_channel;
+  dialog.returnValue = "";
+  dialog.showModal();
+  $("#checkin-go").focus();
+}
+
+async function checkIn() {
+  showError("");
+  try {
+    const data = await postMessage(`${S.me.call} checking in`, S.cfg.nets_channel, randomId(8, HEX));
+    onLiveMessage(data.message);
+    toast(`Checked in on #${S.cfg.nets_channel}`);
+  } catch (e) {
+    showError(e.message);
+  }
+}
+
+// -- copying a permalink ------------------------------------------------------------------
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* fall through */ }
+  // Plain HTTP has no Clipboard API; the older copy command still works from a click.
+  const back = document.activeElement;
+  const area = h("textarea", { class: "offscreen", readonly: "", "aria-hidden": "true" });
+  area.value = text;
+  document.body.append(area);
+  area.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { ok = false; }
+  area.remove();
+  if (back) back.focus();
+  return ok;
+}
+
+async function copyLink(m) {
+  const url = `${location.origin}/meshchat/#msg-${m.id}`;
+  if (await copyText(url)) {
+    toast("Link copied");
+    return;
+  }
+  $("#copy-input").value = url;
+  $("#copy-dialog").showModal();
+  $("#copy-input").select();
+}
+
+// -- banner ---------------------------------------------------------------------------------
+
+function renderBanner() {
+  const b = S.banner;
+  const show = Boolean(b && b.text) && store.get("bannerHidden", null) !== b.epoch;
+  $("#banner").hidden = !show;
+  if (show) $("#banner-text").innerHTML = b.html; // escaped and linked by the server
+  $("#banner-edit").hidden = !S.admin.active;
+}
+
+function openBannerEditor() {
+  const dialog = $("#banner-dialog");
+  $("#banner-input").value = (S.banner && S.banner.text) || "";
+  $("#banner-count").textContent = String($("#banner-input").value.length);
+  $("#banner-error").textContent = "";
+  if ($("#settings").open) $("#settings").close();
+  dialog.showModal();
+  $("#banner-input").focus();
+}
+
+async function saveBanner(text) {
+  try {
+    const data = await api.post("/api/admin/banner", { text });
+    S.banner = data.banner;
+    store.remove("bannerHidden");
+    renderBanner();
+    $("#banner-dialog").close();
+    toast(text ? "Banner saved" : "Banner removed");
+  } catch (e) {
+    $("#banner-error").textContent = e.message;
+    if (e.status === 401 || e.status === 403) refreshAdmin();
+  }
+}
+
+// -- admin ------------------------------------------------------------------------------------
+
+async function refreshAdmin() {
+  try {
+    const cfg = await api.get("/api/config");
+    S.admin = cfg.admin;
+  } catch { /* keep what we had */ }
+  renderAdminSection();
+  renderBanner();
+}
+
+function renderAdminSection() {
+  const a = S.admin;
+  $("#admin-section").hidden = !a.allowed;
+  if (!a.allowed) return;
+  $("#admin-help").textContent = a.active
+    ? "From this address you can archive and purge channels (in a channel's options menu) and edit the banner."
+    : "Sign in to archive and purge channels and to edit the banner.";
+  $("#admin-signin").hidden = a.active || !a.password;
+  $("#admin-actions").hidden = !a.active;
+  $("#admin-logout").hidden = !(a.active && a.password);
+}
+
+async function adminLogin() {
+  $("#admin-error").textContent = "";
+  try {
+    const data = await api.post("/api/admin/login", { password: $("#admin-password").value });
+    S.admin = data.admin;
+    $("#admin-password").value = "";
+    renderAdminSection();
+    renderBanner();
+    toast("Signed in as admin");
+  } catch (e) {
+    $("#admin-error").textContent = e.message;
+  }
+}
+
+async function adminLogout() {
+  try {
+    const data = await api.post("/api/admin/logout", {});
+    S.admin = data.admin;
+  } catch { /* the session ends on its own */ }
+  renderAdminSection();
+  renderBanner();
+}
+
+async function setArchived(name, archived) {
+  try {
+    await api.post("/api/admin/archive", { channel: name, archived });
+    await refreshChannels();
+    toast(archived ? `#${name} archived on this server` : `#${name} unarchived`);
+  } catch (e) {
+    toast(e.message);
+    if (e.status === 401 || e.status === 403) refreshAdmin();
+  }
+}
+
+let purging = null; // { name, counts }
+
+async function openPurge(name) {
+  purging = { name, counts: null };
+  $("#purge-title").textContent = `Purge old messages from #${name}`;
+  $("#purge-summary").textContent = "Counting…";
+  $("#purge-counts").replaceChildren();
+  $("#purge-confirm-row").hidden = true;
+  $("#purge-confirm").checked = false;
+  $("#purge-error").textContent = "";
+  $("#purge-go").disabled = true;
+  $("#purge-go").textContent = "Purge";
+  $("#purge-dialog").showModal();
+  try {
+    showPurgeCounts(await api.get("/api/admin/purge", { channel: name }));
+  } catch (e) {
+    $("#purge-summary").textContent = e.message;
+  }
+}
+
+function plural(n, one, many) {
+  return `${n.toLocaleString()} ${n === 1 ? one : many}`;
+}
+
+function showPurgeCounts(c) {
+  purging.counts = c;
+  const where = channelLabel(c.channel);
+  $("#purge-summary").textContent = c.purgeable
+    ? `${plural(c.purgeable, "message", "messages")} of ${c.total.toLocaleString()} in ${where} can be deleted from this server.`
+    : `Nothing in ${where} can be purged now (${plural(c.total, "message", "messages")}).`;
+  const notes = [];
+  if (c.in_window) notes.push(`${plural(c.in_window, "is", "are")} among the newest ${c.window_size} messages every node shares, so ${c.in_window === 1 ? "it stays" : "they stay"}; deleting them would only sync them back.`);
+  if (c.too_new) notes.push(`${plural(c.too_new, "is", "are")} newer than ${c.min_age_days} days and ${c.too_new === 1 ? "stays" : "stay"}.`);
+  if (c.purgeable) notes.push("Other nodes keep their copies. This can't be undone.");
+  $("#purge-counts").replaceChildren(...notes.map((n) => h("li", {}, n)));
+  $("#purge-confirm-row").hidden = !c.purgeable;
+  $("#purge-confirm").checked = false;
+  $("#purge-confirm-text").textContent = `Delete ${plural(c.purgeable, "message", "messages")} for good`;
+  $("#purge-go").textContent = c.purgeable ? `Purge ${c.purgeable.toLocaleString()}` : "Purge";
+  $("#purge-go").disabled = true;
+}
+
+async function runPurge() {
+  if (!purging || !purging.counts || !$("#purge-confirm").checked) return;
+  $("#purge-go").disabled = true;
+  $("#purge-error").textContent = "";
+  try {
+    const data = await api.post("/api/admin/purge", { channel: purging.name, expect: purging.counts.purgeable });
+    $("#purge-dialog").close();
+    toast(`Purged ${plural(data.purged, "message", "messages")} from ${channelLabel(purging.name)}`);
+  } catch (e) {
+    $("#purge-error").textContent = e.message;
+    if (e.data && e.data.counts) showPurgeCounts(e.data.counts);
+    if (e.status === 401 || e.status === 403) refreshAdmin();
+  }
+}
+
 // -- settings ------------------------------------------------------------------------------------
 
-function openSettings() {
+function openSettings(focusAdmin) {
   const dialog = $("#settings");
   for (const input of dialog.querySelectorAll("input[name=theme]")) input.checked = input.value === window.mcThemePref();
   for (const input of dialog.querySelectorAll("input[name=clock]")) input.checked = input.value === S.settings.clock;
-  for (const input of dialog.querySelectorAll("input[name=notify]")) input.checked = input.value === S.settings.notify;
+  for (const input of dialog.querySelectorAll("input[name=time-display]")) input.checked = input.value === S.settings.timeDisplay;
   $("#sound").checked = S.settings.sound;
-  const available = notificationsAvailable();
-  for (const input of dialog.querySelectorAll("input[name=notify]")) input.disabled = !available && input.value !== "off";
-  $("#notify-help").textContent = available
-    ? (Notification.permission === "denied" ? "Notifications are blocked for this site in your browser settings."
-                                            : "Browser notifications when this tab is in the background.")
-    : "Browser notifications need HTTPS or localhost. This page is plain HTTP, as the mesh requires, so they are not available here. The sound and the unread count in the tab title still work.";
   const select = $("#export-channel");
   select.replaceChildren(h("option", { value: "*" }, "All channels"), h("option", { value: "" }, "No channel"),
     ...Array.from(S.channels.keys()).sort().map((n) => h("option", { value: n }, "#" + n)));
-  select.value = S.view == null ? "*" : S.view;
+  select.value = isChannel(S.view) ? S.view : "*";
   const today = new Date().toISOString().slice(0, 10);
   if (!$("#export-from").value) $("#export-from").value = today;
   if (!$("#export-to").value) $("#export-to").value = today;
   updateExportLink();
-  dialog.showModal();
+  renderAdminSection();
+  if (!dialog.open) dialog.showModal();
+  if (focusAdmin === true && !$("#admin-signin").hidden) $("#admin-password").focus();
 }
 
 function updateExportLink() {
@@ -724,16 +1476,6 @@ function updateExportLink() {
   if ($("#export-from").value) params.set("from", $("#export-from").value);
   if ($("#export-to").value) params.set("to", $("#export-to").value);
   $("#export-link").href = "/api/export?" + params;
-}
-
-async function setNotify(value) {
-  if (value !== "off" && notificationsAvailable() && Notification.permission === "default") {
-    const answer = await Notification.requestPermission();
-    if (answer !== "granted") value = "off";
-  }
-  S.settings.notify = value;
-  store.set("notify", value);
-  for (const input of document.querySelectorAll("input[name=notify]")) input.checked = input.value === value;
 }
 
 function signOut() {
@@ -767,6 +1509,26 @@ function toggleDrawer(id, button) {
   }
 }
 
+function onKey(event) {
+  if (event.defaultPrevented) return;
+  const typing = event.target.closest && event.target.closest("input, textarea, select, [contenteditable]");
+  const dialogOpen = document.querySelector("dialog[open]");
+  if (event.key === "/" && !typing && !dialogOpen && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    event.preventDefault();
+    closeDrawers();
+    if (!$("#status").hidden) leaveStatus();
+    $("#search").focus();
+    $("#search").select();
+  } else if (event.key === "Escape") {
+    if (closeMenu(true) || closeSuggest()) return;
+    closeDrawers();
+  } else if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+    if (dialogOpen || !S.me) return;
+    event.preventDefault();
+    stepChannel(event.key === "ArrowDown" ? 1 : -1);
+  }
+}
+
 function wire() {
   $("#signin-form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -783,8 +1545,34 @@ function wire() {
   area.addEventListener("input", () => {
     updateComposer();
     saveDraft();
+    updateSuggest();
+  });
+  area.addEventListener("click", updateSuggest);
+  area.addEventListener("blur", () => closeSuggest());
+  area.addEventListener("keyup", (event) => {
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End") updateSuggest();
   });
   area.addEventListener("keydown", (event) => {
+    if (suggest.open) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const n = suggest.items.length;
+        suggest.active = (suggest.active + (event.key === "ArrowDown" ? 1 : n - 1)) % n;
+        renderSuggest();
+        return;
+      }
+      if ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab") {
+        event.preventDefault();
+        acceptSuggest(suggest.active);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeSuggest();
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       $("#composer").requestSubmit();
@@ -797,6 +1585,10 @@ function wire() {
     if (isNew) $("#new-channel").focus();
     else store.set("sendChannel", S.sendChannel);
     loadDraft();
+  });
+  $("#checkin").addEventListener("click", openCheckin);
+  $("#checkin-dialog").addEventListener("close", () => {
+    if ($("#checkin-dialog").returnValue === "ok") checkIn();
   });
   let searchTimer = null;
   $("#search-form").addEventListener("submit", (event) => {
@@ -814,31 +1606,67 @@ function wire() {
   box.addEventListener("scroll", () => {
     if (box.scrollTop < 200) loadOlder();
     if (nearBottom(box)) {
-      $("#jump").hidden = true;
-      if (document.visibilityState === "visible") markRead();
+      if (S.newerMore) loadNewer();
+      else {
+        $("#jump").hidden = true;
+        if (document.visibilityState === "visible") markRead();
+      }
     }
   }, { passive: true });
-  $("#jump").addEventListener("click", () => {
-    box.scrollTop = box.scrollHeight;
-    $("#jump").hidden = true;
-    markRead();
+  box.addEventListener("click", (event) => {
+    const line = event.target.closest(".line.target");
+    if (line && !event.target.closest("a, button")) {
+      line.classList.remove("target");
+      S.targetSeq = null;
+    }
   });
+  $("#jump").addEventListener("click", jump);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && S.me && nearBottom(box)) markRead();
+    if (document.visibilityState === "visible" && S.me && nearBottom(box) && !S.newerMore) markRead();
   });
   $("#open-nav").addEventListener("click", () => toggleDrawer("#nav", "#open-nav"));
   $("#open-users").addEventListener("click", () => toggleDrawer("#users", "#open-users"));
   $("#scrim").addEventListener("click", closeDrawers);
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closeDrawers();
+  document.addEventListener("keydown", onKey);
+  $("#open-settings").addEventListener("click", () => openSettings());
+  $("#open-help").addEventListener("click", () => $("#help").showModal());
+  $("#channel-menu").addEventListener("click", openChannelMenu);
+  $("#show-archived").addEventListener("change", (event) => {
+    S.showArchived = event.target.checked;
+    store.set("showArchived", S.showArchived);
+    renderChannels();
   });
-  $("#open-settings").addEventListener("click", openSettings);
   $("#status-close").addEventListener("click", (event) => {
     event.preventDefault();
-    history.pushState(null, "", location.pathname);
-    route();
+    leaveStatus();
   });
-  window.addEventListener("hashchange", route);
+  window.addEventListener("hashchange", onHashChange);
+
+  $("#banner-hide").addEventListener("click", () => {
+    if (S.banner) store.set("bannerHidden", S.banner.epoch);
+    renderBanner();
+  });
+  $("#banner-edit").addEventListener("click", openBannerEditor);
+  $("#admin-banner").addEventListener("click", openBannerEditor);
+  $("#banner-input").addEventListener("input", () => {
+    $("#banner-count").textContent = String($("#banner-input").value.length);
+  });
+  $("#banner-save").addEventListener("click", () => saveBanner($("#banner-input").value.trim()));
+  $("#banner-clear").addEventListener("click", () => saveBanner(""));
+  $("#admin-login").addEventListener("click", adminLogin);
+  $("#admin-password").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      adminLogin();
+    }
+  });
+  $("#admin-logout").addEventListener("click", adminLogout);
+  $("#purge-confirm").addEventListener("change", (event) => {
+    $("#purge-go").disabled = !event.target.checked || !purging || !purging.counts || !purging.counts.purgeable;
+  });
+  $("#purge-go").addEventListener("click", runPurge);
+  $("#purge-cancel").addEventListener("click", () => $("#purge-dialog").close());
+
   const dialog = $("#settings");
   dialog.addEventListener("change", (event) => {
     const t = event.target;
@@ -849,13 +1677,17 @@ function wire() {
       clock.utc = t.value === "utc";
       render("keep");
       renderUsers();
-    } else if (t.name === "notify") setNotify(t.value);
-    else if (t.id === "sound") {
+    } else if (t.name === "time-display") {
+      S.settings.timeDisplay = t.value;
+      store.set("timeDisplay", t.value);
+      render("keep");
+    } else if (t.id === "sound") {
       S.settings.sound = t.checked;
       store.set("sound", t.checked);
     } else if (t.id && t.id.startsWith("export-")) updateExportLink();
   });
   $("#sign-out").addEventListener("click", signOut);
+  for (const d of document.querySelectorAll("dialog")) d.addEventListener("close", () => hideTip());
 }
 
 init();

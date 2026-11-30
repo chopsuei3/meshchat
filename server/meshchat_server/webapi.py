@@ -46,22 +46,31 @@ the CGI actions are untouched.
 
 Errors are JSON objects {"error": "..."} with a 4xx status (5xx if the
 server itself failed), written for the person using the UI.
+
+Archive, purge and the banner live only on this server and need an admin
+(admin.py). POSTs from another site's page are refused (Origin check), and
+every POST needs a JSON body, which a plain form on another site can't send.
 """
 
 import asyncio
 import csv
 import datetime
 import gzip
+import inspect
 import io
 import json
+import logging
 import math
 import re
 import secrets
 import time
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit
 
 from . import SERVER_VERSION, events, protocol, render
+from .admin import Admin, verify_password
 from .http import Response, StreamResponse
+
+log = logging.getLogger("meshchat.webapi")
 
 CALL_SIGN = re.compile(r"[A-Za-z0-9/_.-]{1,32}\Z")
 CLIENT_ID = re.compile(r"[A-Za-z0-9]{1,32}\Z")
@@ -69,10 +78,12 @@ CLIENT_ID = re.compile(r"[A-Za-z0-9]{1,32}\Z")
 # message on every stock node.
 CHANNEL = re.compile(r"[^\s\x00-\x1f\x7f]{0,32}\Z")
 MESSAGE_ID = re.compile(r"[0-9a-f]{8}\Z")
+ANY_MESSAGE_ID = re.compile(r"[0-9A-Fa-f]{1,32}\Z")  # ids as peers may send them
 CURSOR = re.compile(r"(-?\d+(?:\.\d+)?):(\d+)\Z")
 DATE_ISO = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})\Z")
 DATE_US = re.compile(r"(\d{1,2})/(\d{1,2})(?:/(\d{4}|\d{2}))?\Z")
 TOKEN = re.compile(r'"([^"]+)"|(\S+)')
+FROM = re.compile(r"(?<!\S)from:(\S+)", re.IGNORECASE)
 
 PAGE_DEFAULT = 100
 PAGE_MAX = 200
@@ -80,6 +91,8 @@ REPLAY_MAX = 500
 HEARTBEAT = 15  # seconds between keep-alive comments on a quiet stream
 PRESENCE_EVERY = 15  # seconds between presence updates while a stream is open
 EXPORT_MAX = 100000
+BANNER_MAX = 500
+MENTIONS_MAX = 200  # unread mentions listed at most
 
 _JSON_HEADERS = (("Content-Type", "application/json; charset=utf-8"), ("Cache-Control", "no-store"),
                  ("X-Content-Type-Options", "nosniff"))
@@ -149,15 +162,24 @@ class Query:
             return None
         return valid_channel(self.values["channel"])
 
-    def cursor(self):
-        raw = self.get("before")
+    def cursor(self, name="before"):
+        raw = self.get(name)
         if not raw:
             return None
         m = CURSOR.match(raw)
         if not m:
-            raise ApiError(400, "before must look like <epoch>:<seq>, as the previous page returned it")
+            raise ApiError(400, "%s must look like <epoch>:<seq>, as the previous page returned it" % name)
         epoch = float(m.group(1))
         return (int(epoch) if epoch.is_integer() else epoch, int(m.group(2)))
+
+    def mention(self):
+        """The base call sign of ?mention=, or None."""
+        raw = self.get("mention")
+        return render.base_call(valid_call_sign(raw)) if raw else None
+
+    def call(self):
+        raw = self.get("call")
+        return valid_call_sign(raw) if raw else None
 
     def tz(self):
         raw = self.get("tz", "0")
@@ -193,17 +215,28 @@ class WebApi:
         self.state = state
         self.api = api
         self.limiter = RateLimiter(cfg.send_burst, cfg.send_per_minute)
+        self.admin = Admin(cfg)
+        self.login_limiter = RateLimiter(5, 5)
+        self._call_signs = (None, None)
         self.routes = {
             "/api/config": {"GET": self.config},
             "/api/messages": {"GET": self.messages},
+            "/api/message": {"GET": self.message},
             "/api/search": {"GET": self.search},
             "/api/channels": {"GET": self.channels, "POST": self.channels},
+            "/api/callsigns": {"GET": self.call_signs},
             "/api/users": {"GET": self.users},
             "/api/status": {"GET": self.status},
+            "/api/health": {"GET": self.health},
             "/api/send": {"POST": self.send},
             "/api/stream": {"GET": self.stream},
             "/api/poll": {"GET": self.poll},
             "/api/export": {"GET": self.export},
+            "/api/admin/login": {"POST": self.admin_login},
+            "/api/admin/logout": {"POST": self.admin_logout},
+            "/api/admin/archive": {"POST": self.admin_archive},
+            "/api/admin/purge": {"GET": self.admin_purge, "POST": self.admin_purge},
+            "/api/admin/banner": {"POST": self.admin_banner},
         }
 
     async def handle(self, req):
@@ -218,7 +251,12 @@ class WebApi:
                                [("Allow", ", ".join(allow))])
             if req.body_too_large:
                 raise ApiError(413, "the request body is too large")
-            return handler(req, Query(req.query))
+            if req.method == "POST" and not same_origin(req):
+                raise ApiError(403, "requests from pages on other sites are refused")
+            result = handler(req, Query(req.query))
+            if inspect.isawaitable(result):
+                result = await result
+            return result
         except ApiError as e:
             response = self.json({"error": e.message}, status=e.status)
             response.headers += e.headers
@@ -283,11 +321,33 @@ class WebApi:
             "max_message_length": cfg.max_message_length, "classic_ui": cfg.classic_ui,
             "active_seconds": self.state.USERS_ACTIVE, "idle_seconds": self.state.USERS_IDLE,
             "server_time": self.state.now(), "search": self.store.fts or "like",
+            "nets_channel": cfg.nets_channel, "window_size": cfg.window_size,
+            "auto_archive_days": cfg.auto_archive_days, "purge_min_age_days": cfg.purge_min_age_days,
+            "banner": self.state.banner(), "admin": self.admin.describe(req),
         })
 
     def messages(self, req, q):
+        """History, newest first, paging back with ?before; or with ?after,
+        the page after a cursor, oldest first (scrolling down from a link)."""
         limit = q.limit()
-        return self.page(self.store.ui_page(q.channel(), q.cursor(), limit + 1), req, limit)
+        channel, mention, call = q.channel(), q.mention(), q.call()
+        after = q.cursor("after")
+        if after is None:
+            return self.page(self.store.ui_page(channel, q.cursor(), limit + 1, mention, call), req, limit)
+        rows = self.store.ui_newer(channel, after, limit + 1, mention, call)
+        messages = [render.ui_message(row) for row in rows[:limit]]
+        return self.json({"server_time": self.state.now(), "latest_seq": self.store.latest_seq(),
+                          "messages": messages, "more": len(rows) > limit,
+                          "after": "%s:%d" % (messages[-1]["epoch"], messages[-1]["seq"]) if messages else None}, req)
+
+    def message(self, req, q):
+        msg_id = q.get("id", "")
+        if not ANY_MESSAGE_ID.match(msg_id):
+            raise ApiError(400, "id must be a message id")
+        row = self.store.ui_by_id(msg_id)
+        if row is None:
+            raise ApiError(404, "that message is not on this server")
+        return self.json({"server_time": self.state.now(), "message": render.ui_message(row)}, req)
 
     def search(self, req, q):
         text = q.get("q", "").strip()
@@ -295,44 +355,80 @@ class WebApi:
             raise ApiError(400, "type something to search for")
         if len(text) > 200:
             raise ApiError(400, "search text is limited to 200 characters")
+        text, calls = split_from(text)
         terms, ranges, dates = parse_search(text, q.tz(), self.state.now())
+        if not (terms or ranges or calls):
+            raise ApiError(400, "type something to search for")
         limit = q.limit()
-        rows = self.store.search(terms, ranges, q.channel(), q.cursor(), limit + 1)
-        return self.page(rows, req, limit, query={"terms": terms, "dates": dates},
+        rows = self.store.search(terms, ranges, q.channel(), q.cursor(), limit + 1, q.mention(), calls)
+        return self.page(rows, req, limit, query={"terms": terms, "dates": dates, "from": calls},
                          mode=self.store.fts or "like")
 
     def channels(self, req, q):
-        """Channels with message counts; POSTed read marks (the last seq read
-        per channel, "" being posts to no channel, and a default for channels
-        without a mark) add unread counts. Everything's unread is their sum."""
-        read = None
+        """Channels with message counts and archive state; POSTed read marks
+        (the last seq read per channel, "" being posts to no channel, and a
+        default for channels without a mark) add unread counts. Everything's
+        unread is their sum. With {"mentions": {"call", "after"}} it also
+        lists the unread messages that mention that call sign: newer than
+        "after" and than the read mark of their channel, not from that call."""
+        read = mentions = None
         if req.method == "POST":
-            read = self.body(req).get("read", {})
+            body = self.body(req)
+            read = body.get("read", {})
             if not isinstance(read, dict) or not isinstance(read.get("channels", {}), dict):
                 raise ApiError(400, 'read must look like {"default": seq, "channels": {"name": seq}}')
+            mentions = body.get("mentions")
+            if mentions is not None and not isinstance(mentions, dict):
+                raise ApiError(400, 'mentions must look like {"call": "KN6SKP", "after": seq}')
         counts = self.store.channel_counts()
+        states = self.store.channel_states()
+        nets = self.cfg.nets_channel
+        if nets and nets not in counts:
+            counts[nets] = (0, 0)  # always listed, so the check-in button can be reached
         channels, all_unread, none_unread = [], 0, 0
         for name, (count, last_seq) in sorted(counts.items(), key=lambda item: item[0].lower()):
-            entry = {"name": name, "count": count, "last_seq": last_seq}
+            state = states.get(name, {})
+            entry = {"name": name, "count": count, "last_seq": last_seq, "archived": bool(state.get("archived"))}
+            if entry["archived"]:
+                entry.update(archived_at=state["changed"], auto=state["auto"])
             if read is not None:
-                mark = read.get("channels", {}).get(name, read.get("default"))
-                entry["unread"] = self.store.count_after(seq_of(mark), name)
-                all_unread += entry["unread"]
+                entry["unread"] = self.store.count_after(read_mark(read, name), name) if count else 0
+                if not entry["archived"]:
+                    all_unread += entry["unread"]
                 if not name:
                     none_unread = entry["unread"]
             if name:  # posts to no channel show only under Everything
                 channels.append(entry)
         data = {"channels": channels, "total": sum(count for count, _ in counts.values()),
-                "latest_seq": self.store.latest_seq()}
+                "latest_seq": self.store.latest_seq(), "archived": self.store.archived_channels()}
         if read is not None:
             data.update(all_unread=all_unread, none_unread=none_unread)
+        if mentions is not None:
+            call = render.base_call(valid_call_sign(mentions.get("call")))
+            after = seq_of(mentions.get("after"))
+            unread = [{"seq": seq, "channel": channel}
+                      for seq, channel, sender in reversed(self.store.mentions_after(call, after, MENTIONS_MAX))
+                      if render.base_call(sender) != call and seq > read_mark(read, channel)]
+            data["mentions_unread"] = unread
         return self.json(data, req)
+
+    def call_signs(self, req, q):
+        """Everyone who has posted, newest first, for @mention suggestions."""
+        latest = self.store.latest_seq()
+        if self._call_signs[0] != latest:
+            self._call_signs = (latest, [{"call_sign": call, "epoch": epoch}
+                                         for call, epoch in self.store.call_signs()])
+        return self.json({"call_signs": self._call_signs[1]}, req)
+
+    def health(self, req, q):
+        health = self.state.health()
+        return self.json(health, status=200 if health["status"] == "ok" else 503)
 
     def users(self, req, q):
         return self.json(self.state.users_payload(), req)
 
     def status(self, req, q):
-        return self.json(self.state.status_full(), req)
+        return self.json(dict(self.state.status_full(), client_address=client_key(req)), req)
 
     def send(self, req, q):
         data = self.body(req)
@@ -428,7 +524,8 @@ class WebApi:
         return self.json({"server_time": self.state.now(), "latest_seq": latest,
                           "reset": after > latest or len(rows) > REPLAY_MAX,
                           "messages": [render.ui_message(row) for row in rows[:REPLAY_MAX]],
-                          "users": self.state.users_payload(), "status": self.state.status_summary()}, req)
+                          "users": self.state.users_payload(), "status": self.state.status_summary(),
+                          "banner": self.state.banner(), "archived": self.store.archived_channels()}, req)
 
     def export(self, req, q):
         fmt = q.get("format", "csv")
@@ -452,8 +549,133 @@ class WebApi:
                               ("Content-Disposition", 'attachment; filename="%s.%s"' % (name, fmt)),
                               ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")], body)
 
+    # -- admin: this server only ----------------------------------------------------
+
+    def require_admin(self, req):
+        if not self.admin.address_allowed(req):
+            log.info("admin request from %s refused: not in admin_cidrs", client_key(req))
+            raise ApiError(403, "admin actions are not allowed from this address")
+        if not self.admin.is_admin(req):
+            raise ApiError(401, "sign in as admin first (Settings)")
+
+    def audit(self, req, text):
+        log.info("admin %s: %s", client_key(req), text)
+        self.state.log_event("info", text)
+
+    async def admin_login(self, req, q):
+        data = self.body(req)
+        if not self.admin.address_allowed(req):
+            raise ApiError(403, "admin actions are not allowed from this address")
+        if not self.admin.password_required:
+            return self.json({"admin": self.admin.describe(req)})
+        password = data.get("password")
+        if not isinstance(password, str) or not password:
+            raise ApiError(400, "type the admin password")
+        allowed, wait = self.login_limiter.take(client_key(req))
+        if not allowed:
+            raise ApiError(429, "too many tries; wait %d s" % wait, [("Retry-After", str(wait))])
+        # PBKDF2 takes a moment on a small box; keep the event loop free.
+        if not await asyncio.to_thread(verify_password, password, self.cfg.admin_password_hash):
+            log.warning("admin sign-in from %s: wrong password", client_key(req))
+            raise ApiError(401, "wrong password")
+        log.info("admin sign-in from %s", client_key(req))
+        response = self.json({"admin": {"allowed": True, "password": True, "active": True}})
+        response.headers.append(self.admin.start_session(req))
+        return response
+
+    def admin_logout(self, req, q):
+        self.body(req)
+        header = self.admin.end_session(req)
+        allowed = self.admin.address_allowed(req)
+        response = self.json({"admin": {"allowed": allowed, "password": allowed and self.admin.password_required,
+                                        "active": allowed and not self.admin.password_required}})
+        response.headers.append(header)
+        return response
+
+    def admin_archive(self, req, q):
+        data = self.body(req)
+        self.require_admin(req)
+        name = valid_channel(data.get("channel"))
+        archived = data.get("archived")
+        if not isinstance(archived, bool):
+            raise ApiError(400, "archived must be true or false")
+        if not name:
+            raise ApiError(400, "posts to no channel can't be archived")
+        if name not in self.store.channel_counts() and name != self.cfg.nets_channel:
+            raise ApiError(404, "there is no channel #%s" % name)
+        self.store.set_archived(name, archived, self.state.now())
+        self.audit(req, "#%s %s by an admin" % (name, "archived" if archived else "unarchived"))
+        self.state.channels_changed()
+        return self.json({"channel": name, "archived": archived, "all_archived": self.store.archived_channels()})
+
+    def purge_counts(self, name):
+        counts = self.store.purge_counts(name, self.state.now(), self.cfg.window_size,
+                                         self.cfg.purge_min_age_days * 86400)
+        counts.update(channel=name, window_size=self.cfg.window_size, min_age_days=self.cfg.purge_min_age_days)
+        return counts
+
+    def admin_purge(self, req, q):
+        """GET: what a purge would delete. POST {"channel", "expect"}: delete
+        it, if "expect" still equals the purgeable count (the confirmation)."""
+        if req.method == "GET":
+            self.require_admin(req)
+            return self.json(self.purge_counts(valid_channel(q.get("channel", ""))))
+        data = self.body(req)
+        self.require_admin(req)
+        name = valid_channel(data.get("channel"))
+        expect = data.get("expect")
+        if isinstance(expect, bool) or not isinstance(expect, int):
+            raise ApiError(400, "expect must be the number of messages you confirmed")
+        counts = self.purge_counts(name)
+        if not counts["purgeable"]:
+            raise ApiError(400, "nothing in #%s can be purged" % name if name else "nothing can be purged")
+        if counts["purgeable"] != expect:
+            response = self.json({"error": "the count changed to %d; check it and confirm again"
+                                  % counts["purgeable"], "counts": counts}, status=409)
+            return response
+        purged = self.store.purge(name, self.state.now(), self.cfg.window_size, self.cfg.purge_min_age_days * 86400)
+        self.audit(req, "%d old message(s) purged from %s by an admin" % (purged, "#" + name if name else "no channel"))
+        self.state.channels_changed(purged=name)
+        return self.json({"purged": purged, "counts": self.purge_counts(name)})
+
+    def admin_banner(self, req, q):
+        data = self.body(req)
+        self.require_admin(req)
+        text = data.get("text")
+        if not isinstance(text, str):
+            raise ApiError(400, "the banner must be text")
+        text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+        if len(text) > BANNER_MAX:
+            raise ApiError(400, "the banner is limited to %d characters" % BANNER_MAX)
+        if any(ord(c) < 32 and c != "\n" for c in text):
+            raise ApiError(400, "the banner can't contain control characters")
+        banner = self.state.set_banner(text)
+        self.audit(req, "banner %s by an admin" % ("changed" if text else "cleared"))
+        return self.json({"banner": banner})
+
 
 # -- validation and formatting ------------------------------------------------------
+
+
+def same_origin(req):
+    """False for a request a page on another site made (its Origin is not
+    this host); requests without an Origin (curl, old browsers) pass."""
+    origin = req.header("origin")
+    if not origin:
+        return True
+    return urlsplit(origin).netloc.lower() == req.header("host").lower()
+
+
+def split_from(text):
+    """("rest of the query", [call signs]) for from:CALL filters."""
+    calls = []
+    for m in FROM.finditer(text):
+        calls.append(valid_call_sign(m.group(1)))
+    return FROM.sub(" ", text).strip(), calls
+
+
+def read_mark(read, channel):
+    return seq_of(read.get("channels", {}).get(channel, read.get("default")))
 
 
 def valid_call_sign(value):

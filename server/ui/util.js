@@ -66,10 +66,26 @@ function format(epoch, options) {
   return f.format(new Date(epoch * 1000));
 }
 
+// HH:MM, 24-hour; "Z" marks UTC.
 export function timeOfDay(epoch) {
-  return clock.utc
-    ? format(epoch, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) + "Z"
-    : format(epoch, { hour: "numeric", minute: "2-digit" });
+  return format(epoch, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) + (clock.utc ? "Z" : "");
+}
+
+// The actual time: HH:MM today, with the date before that.
+export function actualTime(epoch) {
+  const now = clock.now();
+  if (dayKey(epoch) === dayKey(now)) return timeOfDay(epoch);
+  const sameYear = format(epoch, { year: "numeric" }) === format(now, { year: "numeric" });
+  return format(epoch, sameYear ? { month: "short", day: "numeric" } : { year: "numeric", month: "short", day: "numeric" })
+    + " " + timeOfDay(epoch);
+}
+
+// The call sign alone, as the server matches mentions (render.base_call):
+// upper case, no SSID (-1), and of "/" parts (VE3/W6EOC, KN6SKP/M) the longest.
+export function baseCall(call) {
+  const bare = String(call || "").trim().toUpperCase().replace(/-[0-9]{1,2}$/, "");
+  const parts = bare.split("/").filter(Boolean);
+  return parts.length > 1 ? parts.reduce((a, b) => (b.length > a.length ? b : a)) : bare;
 }
 
 export function exact(epoch) {

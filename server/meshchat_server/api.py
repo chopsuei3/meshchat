@@ -52,6 +52,7 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import time
 from urllib.parse import parse_qsl
 
@@ -86,6 +87,7 @@ class State:
     WINDOW_MAX_AGE = 5  # seconds; the window also depends on the clock
     USERS_ACTIVE = 240  # the stock UI's presence rules, in seconds
     USERS_IDLE = 120
+    HEALTH_STALE = 120  # seconds without a good sync before /api/health says degraded
     _DEBOUNCE = {"users": 5.0, "status": 1.0}
 
     def __init__(self, cfg, store, clock=time.time):
@@ -120,7 +122,34 @@ class State:
         if inserted:
             self._window = None
             self._publish_messages()
+            unarchived = self.store.unarchive_for(inserted, self.now())
+            for name in unarchived:
+                text = "#%s unarchived: a new message arrived" % name
+                log.info(text)
+                self.log_event("info", text)
+            if unarchived:
+                self.channels_changed()
         return inserted
+
+    # -- this server's own settings ------------------------------------------
+
+    def channels_changed(self, purged=None):
+        """Archive state changed, or ``purged`` lost messages: open UIs refetch."""
+        self.hub.publish("channels", {"archived": self.store.archived_channels(), "purged": purged})
+
+    def banner(self):
+        try:
+            data = json.loads(self.store.get_meta("banner") or "{}")
+        except ValueError:
+            data = {}
+        text = data.get("text") or ""
+        return {"text": text, "html": render.message_html(text) if text else "", "epoch": data.get("epoch")}
+
+    def set_banner(self, text):
+        self.store.set_meta("banner", json.dumps({"text": text, "epoch": self.now()}))
+        banner = self.banner()
+        self.hub.publish("banner", banner)
+        return banner
 
     # -- events for the UI --------------------------------------------------
 
@@ -186,6 +215,37 @@ class State:
         return {"in_sync": sum(1 for p in peers if p.get("version_match") and not p.get("error")),
                 "peers": len(peers), "discovery_ok": self.discovery.get("ok"),
                 "version": self.window().version, "latest_seq": self.store.latest_seq()}
+
+    def health(self):
+        """For monitors such as Uptime Kuma: healthy when the database
+        answers, discovery is reachable (or not configured), and every peer
+        answers and has had the same messages_version as this server within
+        the last HEALTH_STALE seconds. (Right after a new message the
+        versions differ for a cycle; that alone is not a problem.)"""
+        problems = []
+        try:
+            self.store.db.execute("SELECT COUNT(*) FROM meta").fetchone()
+            db_ok = True
+        except sqlite3.Error as e:
+            db_ok = False
+            problems.append("database: %s" % e)
+        reachable = self.discovery.get("ok") if self.discovery.get("configured") else None
+        if reachable is False:
+            problems.append("discovery unreachable: %s" % (self.discovery.get("error") or "no answer"))
+        now = self.now()
+        stale = max(self.HEALTH_STALE, 6 * self.cfg.poll_interval)
+        peers = self.peer_list()
+        in_sync = sum(1 for p in peers if not p.get("error") and p.get("last_match") and now - p["last_match"] <= stale)
+        if not peers:
+            problems.append("no peers to sync with")
+        elif in_sync < len(peers):
+            problems.append("%d of %d peers not in sync" % (len(peers) - in_sync, len(peers)))
+        last = max((p["last_sync"] for p in peers if p.get("last_sync")), default=None)
+        return {"status": "degraded" if problems else "ok", "problems": problems, "db_ok": db_ok,
+                "discovery": {"configured": bool(self.discovery.get("configured")), "reachable": reachable},
+                "peers": {"in_sync": in_sync, "total": len(peers)},
+                "last_sync_age": now - last if last is not None else None,
+                "server_time": now, "version": SERVER_VERSION}
 
     def status_full(self):
         window = self.window()
@@ -515,7 +575,7 @@ _CONTENT_TYPES = {
 # rendering bug could not pull in script from a message.
 _APP_HEADERS = (
     ("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:;"
-                                " media-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self';"
+                                " media-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'none';"
                                 " object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),

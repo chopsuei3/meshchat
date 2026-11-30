@@ -41,14 +41,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import logging
 import os
 import signal
 import sys
 
 from . import SERVER_VERSION
+from .admin import hash_password
 from .api import Api, State
 from .config import ConfigError, load_config
+from .housekeeping import Housekeeper
 from .http import HttpServer
 from .store import Store
 from .sync import Syncer
@@ -96,25 +99,44 @@ async def serve(cfg):
         except (NotImplementedError, RuntimeError):
             pass  # Windows: Ctrl-C raises KeyboardInterrupt instead
 
-    sync_task = asyncio.ensure_future(Syncer(cfg, state).run())
+    tasks = [asyncio.ensure_future(Syncer(cfg, state).run()), asyncio.ensure_future(Housekeeper(cfg, state).run())]
     try:
         await stop.wait()
     finally:
         log.info("shutting down")
         state.hub.close()  # ends every /api/stream so the HTTP server can close
-        sync_task.cancel()
-        try:
-            await sync_task
-        except asyncio.CancelledError:
-            pass
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         await server.close()
         store.close()
+
+
+def prompt_hash():
+    """--hash-password: print an admin_password_hash line."""
+    password = getpass.getpass("Admin password: ")
+    if not password:
+        print("meshchat_server: empty password", file=sys.stderr)
+        return 2
+    if getpass.getpass("Again: ") != password:
+        print("meshchat_server: the passwords differ", file=sys.stderr)
+        return 2
+    print("admin_password_hash = %s" % hash_password(password))
+    return 0
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="meshchat_server", description="MeshChat-compatible server (modified version of MeshChat)")
     parser.add_argument("-c", "--config", default="/etc/meshchat-server.ini", help="config file")
+    parser.add_argument("--hash-password", action="store_true",
+                        help="ask for an admin password and print its admin_password_hash line, then exit")
     args = parser.parse_args(argv)
+    if args.hash_password:
+        return prompt_hash()
     try:
         cfg = load_config(args.config)
     except (OSError, ConfigError) as e:
