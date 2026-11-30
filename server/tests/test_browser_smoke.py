@@ -238,8 +238,9 @@ class BrowserSmoke(unittest.TestCase):
         self.assertTrue(page.is_visible("#jump"))
         self.assertEqual(page.text_content("#jump-text"), "Jump to latest")
         page.click("#jump")
+        page.wait_for_selector(".line.target", state="detached")  # back at the latest messages
         page.wait_for_selector(".line:has-text('drill 299')")
-        self.assertEqual(page.locator(".line.target").count(), 0)
+        self.assertTrue(page.is_hidden("#jump"))
 
         # #Drill has been quiet for 40 days, so the server archived it on
         # start: hidden from the list unless it is open or "Show archived" is on.
@@ -321,10 +322,10 @@ class BrowserSmoke(unittest.TestCase):
 
         # Actual times by default; relative after the setting changes.
         first_time = page.text_content(".group-head time")
-        self.assertRegex(first_time, r"\d\d:\d\d")
+        self.assertRegex(first_time, r"\b\d{1,2}:\d\d [AP]M\b")  # 12-hour local time
         page.click("#open-settings")
         page.click("label:has(input[value=relative])")
-        page.wait_for_function("() => ![...document.querySelectorAll('.group-head time')].some(t => /\\d\\d:\\d\\d/.test(t.textContent))")
+        page.wait_for_function("() => ![...document.querySelectorAll('.group-head time')].some(t => /\\d:\\d\\d/.test(t.textContent))")
         self.assertEqual(page.evaluate("localStorage.getItem('mc.timeDisplay')"), '"relative"')
         page.keyboard.press("Escape")
 

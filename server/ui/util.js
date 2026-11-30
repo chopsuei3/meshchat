@@ -66,12 +66,14 @@ function format(epoch, options) {
   return f.format(new Date(epoch * 1000));
 }
 
-// HH:MM, 24-hour; "Z" marks UTC.
+// Local time as 12-hour (2:05 PM); UTC as 24-hour with a Z (14:05Z), as Zulu time is written.
 export function timeOfDay(epoch) {
-  return format(epoch, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) + (clock.utc ? "Z" : "");
+  return clock.utc
+    ? format(epoch, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) + "Z"
+    : format(epoch, { hour: "numeric", minute: "2-digit", hour12: true });
 }
 
-// The actual time: HH:MM today, with the date before that.
+// The actual time: the time of day today, with the date before that.
 export function actualTime(epoch) {
   const now = clock.now();
   if (dayKey(epoch) === dayKey(now)) return timeOfDay(epoch);
