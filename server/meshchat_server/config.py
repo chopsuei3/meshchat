@@ -82,6 +82,9 @@ class Config:
 
     auto_archive_days: int = 30  # archive channels quiet this long; 0 never
     purge_min_age_days: int = 7  # purge only messages older than this
+    # Nodes whose posts the cleanup tool keeps (python3 -m meshchat_server.cleanup);
+    # posts from any other node are removed. Empty: the tool refuses to run.
+    keep_nodes: List[str] = field(default_factory=list)
 
     # Who may archive, purge and edit the banner: source addresses, and a
     # password (hashed) if set.
@@ -158,6 +161,7 @@ def load_config(path):
 
     cfg.auto_archive_days = number("channels", "auto_archive_days", cfg.auto_archive_days)
     cfg.purge_min_age_days = number("channels", "purge_min_age_days", cfg.purge_min_age_days)
+    cfg.keep_nodes = [item for item in re.split(r"[,\s]+", get("cleanup", "keep_nodes", "") or "") if item]
 
     cfg.admin_cidrs = parse_cidrs(get("admin", "admin_cidrs", DEFAULT_ADMIN_CIDRS))
     cfg.admin_password_hash = get("admin", "admin_password_hash", "")

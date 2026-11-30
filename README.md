@@ -72,6 +72,7 @@ To set an admin password, run `cd /opt/meshchat/server && python3 -m meshchat_se
 | `[ui] nets_channel` | `Net` | Channel with the Check in button; empty turns it off |
 | `[channels] auto_archive_days` | `30` | Archive channels quiet this long; `0` never |
 | `[channels] purge_min_age_days` | `7` | Purge only messages older than this |
+| `[cleanup] keep_nodes` | empty | Nodes whose posts the cleanup tool keeps (this server's are always kept) |
 | `[admin] admin_cidrs` | `127.0.0.0/8, ::1/128` | Client addresses allowed to archive, purge and edit the banner |
 | `[admin] admin_password_hash` | empty | Also require this password (`--hash-password`) |
 | `[storage] db_path` | `/var/lib/meshchat-server/meshchat.db` | SQLite database |
@@ -126,6 +127,26 @@ sudo systemctl start meshchat-server
 ```
 
 Messages newer than the backup come back from peers on the next sync, as far as their 500-message windows reach.
+
+## Removing messages from outside the zone
+
+While its Local Services are being changed, a stock MeshChat node can briefly fall back to the AREDN-wide "MeshChat" zone and pull that zone's messages, which this server then copies. The cleanup tool removes every post not made through a node in `[cleanup] keep_nodes` (or this server), and those messages can't sync back in afterwards.
+
+Check what it would remove, then remove it:
+
+```sh
+cd /opt/meshchat/server && sudo python3 -B -m meshchat_server.cleanup -c /etc/meshchat-server.ini --dry-run
+cd /opt/meshchat/server && sudo python3 -B -m meshchat_server.cleanup -c /etc/meshchat-server.ini
+```
+
+Run it daily at 04:30 (after the backup), and see what it did:
+
+```sh
+echo '30 4 * * * root cd /opt/meshchat/server && python3 -B -m meshchat_server.cleanup -c /etc/meshchat-server.ini 2>&1 | logger -t meshchat-cleanup' | sudo tee /etc/cron.d/meshchat-cleanup
+journalctl -t meshchat-cleanup
+```
+
+A stock peer that still holds removed messages stays out of sync until it drops them; rebooting it clears its copy.
 
 ## License and attribution
 
