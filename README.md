@@ -27,7 +27,7 @@ A MeshChat-compatible server in Python for any Linux host on an AREDN mesh (a Ra
 sudo apt install python3 python3-venv git
 sudo git clone https://github.com/chopsuei3/meshchat.git /opt/meshchat
 sudo cp /opt/meshchat/server/meshchat-server.ini /etc/meshchat-server.ini
-sudo nano /etc/meshchat-server.ini
+sudo vim /etc/meshchat-server.ini
 cd /opt/meshchat/server && python3 -B -m unittest discover -s tests -t .
 sudo cp /opt/meshchat/server/systemd/meshchat-server.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now meshchat-server
