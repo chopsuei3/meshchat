@@ -79,10 +79,6 @@ function isChannel(view) {
   return typeof view === "string" && view !== MENTIONS;
 }
 
-function channelLabel(name) {
-  return name ? "#" + name : "no channel";
-}
-
 let toastTimer = null;
 function toast(text) {
   const el = $("#toast");
@@ -469,8 +465,8 @@ function onEvent(name, data) {
       renderBanner();
     }
   } else if (name === "channels") {
-    if (data.purged != null) {
-      if (S.view == null || S.view === MENTIONS || S.view === data.purged) loadView();
+    if (data.purged != null || data.purged_all) {
+      if (S.view == null || S.view === MENTIONS || data.purged_all || S.view === data.purged) loadView();
       refreshChannels();
     } else if ((data.archived || []).join("\n") !== S.archivedKey) refreshChannels();
   }
@@ -757,8 +753,12 @@ function renderViewHead() {
   $("#view-title").textContent = title;
   const channel = isChannel(S.view) ? S.channels.get(S.view) : null;
   $("#view-archived").hidden = !(channel && channel.archived);
-  $("#channel-menu").hidden = !isChannel(S.view);
-  $("#channel-menu").setAttribute("aria-label", isChannel(S.view) ? `#${S.view} options` : "Channel options");
+  // Everything has options only for admins (purging old messages).
+  $("#channel-menu").hidden = !(isChannel(S.view) || (S.view == null && S.admin.allowed));
+  $("#channel-menu").setAttribute("aria-label", isChannel(S.view) ? `#${S.view} options` : "Everything options");
+  $("#channel-menu").dataset.tip = !isChannel(S.view)
+    ? (S.admin.active ? "Purge old messages." : "Sign in as admin to purge old messages.")
+    : S.admin.active ? "Pin, archive or purge this channel." : "Pin this channel to the top.";
   $("#checkin").hidden = !(S.cfg.nets_channel && S.view === S.cfg.nets_channel);
   setTitle();
 }
@@ -777,9 +777,17 @@ function renderSendChannels() {
 
 function openChannelMenu() {
   const name = S.view;
+  const admin = S.admin;
+  if (name == null) {
+    openMenu($("#channel-menu"), [
+      admin.active ? { label: "Purge old posts with no channel…", danger: true, onSelect: () => openPurge("") } : null,
+      admin.active ? { label: "Purge old messages from all channels…", danger: true, onSelect: () => openPurge(null) } : null,
+      admin.allowed && !admin.active ? { label: "Admin sign-in…", onSelect: () => openSettings(true) } : null,
+    ], "Everything options");
+    return;
+  }
   const channel = S.channels.get(name) || { archived: false };
   const fav = S.favorites.includes(name);
-  const admin = S.admin;
   openMenu($("#channel-menu"), [
     { label: fav ? "Unpin from the top" : "Pin to the top", onSelect: () => toggleFavorite(name) },
     admin.active ? { label: channel.archived ? `Unarchive #${name}` : `Archive #${name}`,
@@ -1347,10 +1355,11 @@ async function refreshAdmin() {
 
 function renderAdminSection() {
   const a = S.admin;
+  if (S.me) renderViewHead(); // the ⋯ menu on Everything is for admins
   $("#admin-section").hidden = !a.allowed;
   if (!a.allowed) return;
   $("#admin-help").textContent = a.active
-    ? "From this address you can archive and purge channels (in a channel's options menu) and edit the banner."
+    ? "From this address you can archive and purge with the ⋯ button next to a channel's name (or Everything), and edit the banner."
     : "Sign in to archive and purge channels and to edit the banner.";
   $("#admin-signin").hidden = a.active || !a.password;
   $("#admin-actions").hidden = !a.active;
@@ -1391,11 +1400,21 @@ async function setArchived(name, archived) {
   }
 }
 
-let purging = null; // { name, counts }
+let purging = null; // { name, counts }; name "" is posts to no channel, null every channel
+
+// What a purge covers, as the dialog and the toast say it.
+function purgeScope(name) {
+  if (name == null) return { title: "Purge old messages from all channels", from: "all channels",
+                             things: ["message", "messages"], where: ", across all channels," };
+  if (name === "") return { title: "Purge old posts with no channel", from: "posts with no channel",
+                            things: ["post with no channel", "posts with no channel"], where: "" };
+  return { title: `Purge old messages from #${name}`, from: "#" + name, things: ["message", "messages"],
+           where: ` in #${name}` };
+}
 
 async function openPurge(name) {
   purging = { name, counts: null };
-  $("#purge-title").textContent = `Purge old messages from #${name}`;
+  $("#purge-title").textContent = purgeScope(name).title;
   $("#purge-summary").textContent = "Counting…";
   $("#purge-counts").replaceChildren();
   $("#purge-confirm-row").hidden = true;
@@ -1405,7 +1424,7 @@ async function openPurge(name) {
   $("#purge-go").textContent = "Purge";
   $("#purge-dialog").showModal();
   try {
-    showPurgeCounts(await api.get("/api/admin/purge", { channel: name }));
+    showPurgeCounts(await api.get("/api/admin/purge", name == null ? { all: 1 } : { channel: name }));
   } catch (e) {
     $("#purge-summary").textContent = e.message;
   }
@@ -1417,10 +1436,11 @@ function plural(n, one, many) {
 
 function showPurgeCounts(c) {
   purging.counts = c;
-  const where = channelLabel(c.channel);
+  const scope = purgeScope(purging.name);
+  const [one, many] = scope.things;
   $("#purge-summary").textContent = c.purgeable
-    ? `${plural(c.purgeable, "message", "messages")} of ${c.total.toLocaleString()} in ${where} can be deleted from this server.`
-    : `Nothing in ${where} can be purged now (${plural(c.total, "message", "messages")}).`;
+    ? `${c.purgeable.toLocaleString()} of ${plural(c.total, one, many)}${scope.where} can be deleted from this server.`
+    : `Nothing can be purged from ${scope.from} now (${plural(c.total, one, many)}).`;
   const notes = [];
   if (c.in_window) notes.push(`${plural(c.in_window, "is", "are")} among the newest ${c.window_size} messages every node shares, so ${c.in_window === 1 ? "it stays" : "they stay"}; deleting them would only sync them back.`);
   if (c.too_new) notes.push(`${plural(c.too_new, "is", "are")} newer than ${c.min_age_days} days and ${c.too_new === 1 ? "stays" : "stay"}.`);
@@ -1428,7 +1448,7 @@ function showPurgeCounts(c) {
   $("#purge-counts").replaceChildren(...notes.map((n) => h("li", {}, n)));
   $("#purge-confirm-row").hidden = !c.purgeable;
   $("#purge-confirm").checked = false;
-  $("#purge-confirm-text").textContent = `Delete ${plural(c.purgeable, "message", "messages")} for good`;
+  $("#purge-confirm-text").textContent = `Delete ${plural(c.purgeable, one, many)} for good`;
   $("#purge-go").textContent = c.purgeable ? `Purge ${c.purgeable.toLocaleString()}` : "Purge";
   $("#purge-go").disabled = true;
 }
@@ -1438,9 +1458,10 @@ async function runPurge() {
   $("#purge-go").disabled = true;
   $("#purge-error").textContent = "";
   try {
-    const data = await api.post("/api/admin/purge", { channel: purging.name, expect: purging.counts.purgeable });
+    const scope = purging.name == null ? { all: true } : { channel: purging.name };
+    const data = await api.post("/api/admin/purge", { ...scope, expect: purging.counts.purgeable });
     $("#purge-dialog").close();
-    toast(`Purged ${plural(data.purged, "message", "messages")} from ${channelLabel(purging.name)}`);
+    toast(`Purged ${plural(data.purged, "message", "messages")} from ${purgeScope(purging.name).from}`);
   } catch (e) {
     $("#purge-error").textContent = e.message;
     if (e.data && e.data.counts) showPurgeCounts(e.data.counts);

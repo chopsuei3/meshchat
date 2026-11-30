@@ -416,24 +416,25 @@ class Store:
     # -- purge (this server only) -------------------------------------------
 
     def purge_counts(self, channel, now, window_size, min_age):
-        """How a purge of ``channel`` would go: {total, in_window, too_new,
-        purgeable}. Only messages outside the newest-``window_size`` sync
-        window and older than ``min_age`` seconds can be purged."""
+        """How a purge of ``channel`` ("" for posts to no channel, None for
+        every channel) would go: {total, in_window, too_new, purgeable}.
+        Only messages outside the newest-``window_size`` sync window and
+        older than ``min_age`` seconds can be purged."""
+        scope, args = _purge_scope(channel)
         total, in_window, too_new = self.db.execute(
             "SELECT COUNT(*), COALESCE(SUM(w.seq IS NOT NULL), 0), COALESCE(SUM(w.seq IS NULL AND m.epoch >= ?), 0)"
-            " FROM messages m LEFT JOIN (%s) w ON w.seq = m.seq WHERE m.body IS NOT NULL AND m.channel = ?"
-            % _WINDOW_SEQS,
-            (now - min_age, now + protocol.VALID_FUTURE_MESSAGE_TIME, window_size, channel)).fetchone()
+            " FROM messages m LEFT JOIN (%s) w ON w.seq = m.seq WHERE %s" % (_WINDOW_SEQS, scope),
+            [now - min_age, now + protocol.VALID_FUTURE_MESSAGE_TIME, window_size] + args).fetchone()
         return {"total": total, "in_window": in_window, "too_new": too_new, "purgeable": total - in_window - too_new}
 
     def purge(self, channel, now, window_size, min_age):
         """Delete the purgeable messages of ``channel`` (see purge_counts)
         and remember their ids. Returns how many were deleted."""
+        scope, args = _purge_scope(channel)
         with self.db:
             rows = self.db.execute(
-                "SELECT seq, id FROM messages WHERE body IS NOT NULL AND channel = ? AND epoch < ?"
-                " AND seq NOT IN (%s)" % _WINDOW_SEQS,
-                (channel, now - min_age, now + protocol.VALID_FUTURE_MESSAGE_TIME, window_size)).fetchall()
+                "SELECT m.seq, m.id FROM messages m WHERE %s AND m.epoch < ? AND m.seq NOT IN (%s)" % (scope, _WINDOW_SEQS),
+                args + [now - min_age, now + protocol.VALID_FUTURE_MESSAGE_TIME, window_size]).fetchall()
             self.db.executemany("INSERT OR IGNORE INTO purged (id, time) VALUES (?, ?)",
                                 [(msg_id, int(now)) for _, msg_id in rows])
             self.db.executemany("DELETE FROM messages WHERE seq = ?", [(seq,) for seq, _ in rows])
@@ -474,6 +475,13 @@ class Store:
 _WINDOW_ORDER = "ORDER BY epoch DESC, idnum DESC, raw DESC"
 # The seqs of the sync window; parameters: the valid-time limit, the window size.
 _WINDOW_SEQS = "SELECT seq FROM messages WHERE epoch < ? %s LIMIT ?" % _WINDOW_ORDER
+
+
+def _purge_scope(channel):
+    """The displayable messages of one channel, or of every channel (None)."""
+    if channel is None:
+        return "m.body IS NOT NULL", []
+    return "m.body IS NOT NULL AND m.channel = ?", [channel]
 
 
 def _ui_values(line):

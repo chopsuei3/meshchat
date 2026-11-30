@@ -133,9 +133,11 @@ class State:
 
     # -- this server's own settings ------------------------------------------
 
-    def channels_changed(self, purged=None):
-        """Archive state changed, or ``purged`` lost messages: open UIs refetch."""
-        self.hub.publish("channels", {"archived": self.store.archived_channels(), "purged": purged})
+    def channels_changed(self, purged=None, purged_all=False):
+        """Archive state changed, or channel ``purged`` (every channel if
+        ``purged_all``) lost messages: open UIs refetch."""
+        self.hub.publish("channels", {"archived": self.store.archived_channels(), "purged": purged,
+                                      "purged_all": purged_all})
 
     def banner(self):
         try:

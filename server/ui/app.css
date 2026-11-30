@@ -104,6 +104,9 @@ kbd { font: 600 12px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 .icon-btn.small { width: 32px; height: 32px; border-radius: 8px; }
 .icon-btn.tiny { width: 28px; height: 28px; border-radius: 7px; }
 .icon-btn.small svg, .icon-btn.tiny svg { width: 17px; height: 17px; }
+.options-btn { border: 1px solid var(--field); background: var(--surface); }
+.options-btn svg { stroke-width: 3.4; }
+.options-btn[aria-expanded="true"] { border-color: var(--accent); background: var(--soft); color: var(--soft-text); }
 .chip {
   display: inline-flex; align-items: center; gap: 5px; min-height: 34px; padding: 0 12px; border-radius: 999px;
   border: 1px solid var(--success); background: transparent; color: var(--success); font-size: 13.5px; font-weight: 600; cursor: pointer;

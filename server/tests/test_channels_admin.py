@@ -263,7 +263,7 @@ class Purge(unittest.TestCase):
                                                   b"node", rng.choice(channels).encode()))
             self.state.add_lines(lines, "test")
             before = self.peer_view()
-            for channel in channels:
+            for channel in rng.sample(channels + [None], len(channels) + 1):  # None: every channel at once
                 min_age = rng.choice([0, DAY, 7 * DAY])
                 expected = self.store.purge_counts(channel, self.now, size, min_age)["purgeable"]
                 self.assertEqual(self.store.purge(channel, self.now, size, min_age), expected)
@@ -303,9 +303,33 @@ class PurgeApi(WebApiCase):
         self.assertEqual(self.post("/api/admin/purge", {"channel": "Net", "expect": 0})[0], 400)
         self.assertEqual(self.post("/api/admin/purge", {"channel": "Old", "expect": 0})[0], 400)
 
+    def test_no_channel_and_all_channels(self):
+        now = int(time.time())
+        self.peer_sends([peer_line(300 + i, "old general %d" % i, epoch=now - 20 * DAY + i) for i in range(4)])
+        raw = self.request("GET", "/cgi-bin/meshchat?action=messages_raw")
+        version = self.request("GET", "/cgi-bin/meshchat?action=messages_version")[2]
+        counts = self.get("/api/admin/purge?channel=")[2]
+        self.assertEqual((counts["total"], counts["purgeable"], counts["all"]), (4, 4, False))
+        counts = self.get("/api/admin/purge?all=1")[2]
+        self.assertEqual({k: counts[k] for k in ("total", "in_window", "too_new", "purgeable", "all", "channel")},
+                         {"total": 25, "in_window": 10, "too_new": 3, "purgeable": 12, "all": True, "channel": None})
+        self.assertEqual(self.post("/api/admin/purge", {"channel": "", "expect": 4})[2]["purged"], 4)
+        status, _, data = self.post("/api/admin/purge", {"all": True, "expect": 12})
+        self.assertEqual((status, data["counts"]["purgeable"]), (409, 8))  # the 4 are gone already
+        status, _, data = self.post("/api/admin/purge", {"all": True, "expect": 8})
+        self.assertEqual((status, data["purged"], data["counts"]["purgeable"]), (200, 8, 0))
+        self.assertEqual(self.store.ui_count(), 13)  # the window's 10 and 3 too new
+        self.assertEqual(self.request("GET", "/cgi-bin/meshchat?action=messages_raw"), raw)
+        self.assertEqual(self.request("GET", "/cgi-bin/meshchat?action=messages_version")[2], version)
+        self.assertEqual(self.post("/api/admin/purge", {"all": True, "expect": 0})[0], 400)
+        self.assertIn("8 old message(s) purged from all channels by an admin", [e["text"] for e in self.state.events])
+        self.assertIn("4 old message(s) purged from posts to no channel by an admin", [e["text"] for e in self.state.events])
+
     def test_denied_without_admin(self):
         self.cfg.admin_cidrs = parse_cidrs("10.0.0.0/8")
         self.assertEqual(self.post("/api/admin/purge", {"channel": "Old", "expect": 8})[0], 403)
+        self.assertEqual(self.post("/api/admin/purge", {"all": True, "expect": 8})[0], 403)
+        self.assertEqual(self.get("/api/admin/purge?all=1")[0], 403)
         self.assertEqual(self.store.ui_count(), 21)
 
 

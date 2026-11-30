@@ -98,8 +98,8 @@
         <h2 id="view-title" class="view-title">Everything</h2>
         <span id="view-archived" class="tag muted-tag" hidden
               data-tip="Archived on this server: hidden from the channel list until a new message arrives.">archived</span>
-        <button type="button" class="icon-btn small" id="channel-menu" aria-label="Channel options" aria-haspopup="menu"
-                aria-expanded="false" hidden>
+        <button type="button" class="icon-btn small options-btn" id="channel-menu" aria-label="Channel options"
+                aria-haspopup="menu" aria-expanded="false" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg>
         </button>
       </div>
@@ -258,7 +258,7 @@
     </section>
     <section>
       <h3>Archive and purge</h3>
-      <p>Archiving hides a channel from the list on this server only; its messages stay and still sync, and a new message brings it back. Purging deletes a channel's old messages from this server's history, never the newest <span class="help-window">500</span> that every node shares, nor anything newer than <span class="help-age">7 days</span>. Only admins can do either, and other nodes keep their copies.</p>
+      <p>Archiving hides a channel from the list on this server only; its messages stay and still sync, and a new message brings it back. Purging deletes old messages from this server's history (one channel's, or from Everything's ⋯ menu, posts with no channel or all of them), never the newest <span class="help-window">500</span> that every node shares, nor anything newer than <span class="help-age">7 days</span>. Only admins can do either, and other nodes keep their copies.</p>
     </section>
     <section>
       <h3>The sync indicator</h3>

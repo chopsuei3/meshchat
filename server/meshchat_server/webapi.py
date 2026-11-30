@@ -609,33 +609,40 @@ class WebApi:
         return self.json({"channel": name, "archived": archived, "all_archived": self.store.archived_channels()})
 
     def purge_counts(self, name):
+        """``name``: a channel, "" for posts to no channel, None for all."""
         counts = self.store.purge_counts(name, self.state.now(), self.cfg.window_size,
                                          self.cfg.purge_min_age_days * 86400)
-        counts.update(channel=name, window_size=self.cfg.window_size, min_age_days=self.cfg.purge_min_age_days)
+        counts.update(channel=name, all=name is None, window_size=self.cfg.window_size,
+                      min_age_days=self.cfg.purge_min_age_days)
         return counts
 
     def admin_purge(self, req, q):
-        """GET: what a purge would delete. POST {"channel", "expect"}: delete
-        it, if "expect" still equals the purgeable count (the confirmation)."""
+        """GET ?channel= (or ?all=1): what a purge would delete. POST
+        {"channel" or "all": true, "expect"}: delete it, if "expect" still
+        equals the purgeable count (the confirmation)."""
         if req.method == "GET":
             self.require_admin(req)
-            return self.json(self.purge_counts(valid_channel(q.get("channel", ""))))
+            return self.json(self.purge_counts(None if q.get("all") == "1" else valid_channel(q.get("channel", ""))))
         data = self.body(req)
         self.require_admin(req)
-        name = valid_channel(data.get("channel"))
+        if data.get("all") is True:
+            name, where = None, "all channels"
+        else:
+            name = valid_channel(data.get("channel"))
+            where = "#" + name if name else "posts to no channel"
         expect = data.get("expect")
         if isinstance(expect, bool) or not isinstance(expect, int):
             raise ApiError(400, "expect must be the number of messages you confirmed")
         counts = self.purge_counts(name)
         if not counts["purgeable"]:
-            raise ApiError(400, "nothing in #%s can be purged" % name if name else "nothing can be purged")
+            raise ApiError(400, "nothing in %s can be purged" % where)
         if counts["purgeable"] != expect:
             response = self.json({"error": "the count changed to %d; check it and confirm again"
                                   % counts["purgeable"], "counts": counts}, status=409)
             return response
         purged = self.store.purge(name, self.state.now(), self.cfg.window_size, self.cfg.purge_min_age_days * 86400)
-        self.audit(req, "%d old message(s) purged from %s by an admin" % (purged, "#" + name if name else "no channel"))
-        self.state.channels_changed(purged=name)
+        self.audit(req, "%d old message(s) purged from %s by an admin" % (purged, where))
+        self.state.channels_changed(purged=name, purged_all=name is None)
         return self.json({"purged": purged, "counts": self.purge_counts(name)})
 
     def admin_banner(self, req, q):

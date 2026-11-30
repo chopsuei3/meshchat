@@ -270,6 +270,17 @@ class BrowserSmoke(unittest.TestCase):
         page.wait_for_selector(".line:has-text('KN6SKP checking in')")
         self.nav(page, "Everything")
 
+        # Everything has a ⋯ menu for admins, to purge posts with no channel or every channel.
+        page.click("#channel-menu")
+        labels = page.eval_on_selector_all(".menu button", "bs => bs.map(b => b.textContent)")
+        self.assertEqual(labels, ["Purge old posts with no channel…", "Purge old messages from all channels…"])
+        page.click(".menu button:has-text('all channels')")
+        page.wait_for_selector("#purge-dialog[open]")
+        self.assertEqual(page.text_content("#purge-title"), "Purge old messages from all channels")
+        page.wait_for_function("() => document.querySelector('#purge-summary').textContent.startsWith('Nothing can be purged from all channels')")
+        self.assertTrue(page.is_disabled("#purge-go"))  # every message is still in the sync window
+        page.click("#purge-cancel")
+
         # Scrolled up when something arrives: the pill goes to the first new one.
         page.eval_on_selector("#messages", "box => { box.scrollTop = box.scrollHeight / 2; }")
         page.wait_for_timeout(300)
