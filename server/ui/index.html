@@ -131,16 +131,39 @@
         <span id="count" class="count" tabindex="0"
               data-tip="Characters used and the most one message can have."></span>
       </div>
+      <div id="replying" class="compose-note" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+        <span class="note-text">Replying to <strong id="reply-call"></strong>: <span id="reply-snippet"></span></span>
+        <button type="button" class="icon-btn tiny" id="reply-cancel" aria-label="Cancel the reply">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+      <div id="attach" class="compose-note" hidden>
+        <img id="attach-img" alt="The image to post">
+        <span class="note-text" id="attach-info"></span>
+        <button type="button" class="icon-btn tiny" id="attach-remove" aria-label="Remove the image">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
       <div class="composer-input">
+        <button type="button" class="icon-btn compose-btn" id="emoji-btn" aria-label="Emoji" aria-haspopup="dialog"
+                aria-expanded="false" data-tip="Add an emoji, or type : and a name, like :thumbs_up:.">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01"/></svg>
+        </button>
+        <button type="button" class="icon-btn compose-btn" id="image-btn" aria-label="Add an image" hidden
+                data-tip="Add a picture (or paste or drop one); it is stored on this server.">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 16 5-5 4 4 3-3 6 6M15.5 9.5h.01"/></svg>
+        </button>
+        <input type="file" id="image-file" accept="image/*" hidden>
         <label for="message" class="sr-only">Message</label>
         <textarea id="message" rows="1" placeholder="Message · @ to mention" aria-describedby="compose-help compose-error"
                   aria-autocomplete="list" aria-controls="suggest"></textarea>
         <button type="submit" id="send" class="send" aria-label="Send">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6"/></svg>
         </button>
-        <ul id="suggest" class="suggest" role="listbox" aria-label="Call signs" hidden></ul>
+        <ul id="suggest" class="suggest" role="listbox" aria-label="Suggestions" hidden></ul>
       </div>
-      <p id="compose-help" class="sr-only">Enter sends. Shift and Enter starts a new line. Type @ for call sign suggestions.</p>
+      <p id="compose-help" class="sr-only">Enter sends. Shift and Enter starts a new line. Type @ for call signs and : for emoji.</p>
       <p id="compose-error" class="error" role="alert"></p>
     </form>
   </main>
@@ -201,10 +224,19 @@
         </div>
       </fieldset>
     </div>
-    <fieldset>
-      <legend>Alerts</legend>
-      <label class="check"><input type="checkbox" id="sound"> Sound for new messages</label>
-    </fieldset>
+    <div class="settings-row">
+      <fieldset data-tip="Where your own messages sit in the list, in this browser.">
+        <legend>Your messages</legend>
+        <div class="segmented">
+          <label><input type="radio" name="align" value="left"><span>Left</span></label>
+          <label><input type="radio" name="align" value="right"><span>Right</span></label>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Alerts</legend>
+        <label class="check"><input type="checkbox" id="sound"> Sound for new messages</label>
+      </fieldset>
+    </div>
     <fieldset data-tip="Saves the chosen channel and dates as a file; times in it are UTC.">
       <legend>Export log</legend>
       <div class="export-grid">
@@ -253,6 +285,14 @@
       <p>Type @ and a call sign; suggestions come from active users and everyone who has posted. Mentions of you are highlighted and collected under Mentions, ignoring case and SSIDs such as -1. Stations on stock MeshChat see the @CALLSIGN as plain text.</p>
     </section>
     <section>
+      <h3>Replies, reactions and emoji</h3>
+      <p>Point at a message (or tap it) for Reply, React and Copy link. A reply starts with a ↪ line quoting the message, which stock MeshChat users see as text, while reactions stay on this server and other nodes never see them. Use the 😊 button for emoji, or type : and a name, like :thumbs_up:.</p>
+    </section>
+    <section>
+      <h3>Images</h3>
+      <p>Use the picture button, or paste or drop an image, to post it; it is shrunk, its location data removed, and it is stored on this server. Everyone else gets a link to it, which stock MeshChat shows as a link. Admins can remove an image.</p>
+    </section>
+    <section>
       <h3>Why messages can't be edited or deleted</h3>
       <p>Every message is copied to every MeshChat node in the zone, and nodes only ever add messages they don't have. An edit or delete could never reach the other nodes, so messages stay as sent.</p>
     </section>
@@ -262,7 +302,7 @@
     </section>
     <section>
       <h3>The sync indicator</h3>
-      <p>“In sync 1/1” means this server has the same newest messages as each MeshChat node it found in the zone; amber or red means some or all differ or can't be reached. Live means updates arrive at once, Polling that the page checks every 15 seconds. Open it for the details and the server log.</p>
+      <p>“In sync 1/1” means this server has the same newest messages as each MeshChat node it found in the zone; amber or red means some or all differ or can't be reached. Live means updates arrive at once and Polling that the page checks every 15 seconds; open it for details and the server log. On your own messages, ✓✓ means every peer has it.</p>
     </section>
     <section>
       <h3>Times</h3>
@@ -276,6 +316,7 @@
         <dt><kbd>Alt</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd></dt><dd>Previous or next channel</dd>
         <dt><kbd>Enter</kbd></dt><dd>Send (<kbd>Shift</kbd> + <kbd>Enter</kbd> for a new line)</dd>
         <dt><kbd>@</kbd></dt><dd>Mention: <kbd>↑</kbd> <kbd>↓</kbd> to choose, <kbd>Enter</kbd> or <kbd>Tab</kbd> to insert</dd>
+        <dt><kbd>:</kbd></dt><dd>Emoji by name, chosen the same way</dd>
         <dt><kbd>←</kbd> / <kbd>→</kbd></dt><dd>On a panel edge: resize it</dd>
       </dl>
     </section>
@@ -337,6 +378,17 @@
     <p class="help">Copying isn't available here; select the link and copy it.</p>
     <input id="copy-input" readonly aria-labelledby="copy-title">
     <div class="dialog-actions"><button type="submit" class="button" value="ok">Done</button></div>
+  </form>
+</dialog>
+
+<dialog id="confirm-dialog" class="dialog small-dialog" aria-labelledby="confirm-title">
+  <form method="dialog" class="dialog-body">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text"></p>
+    <div class="dialog-actions">
+      <button type="submit" class="button secondary" value="cancel">Cancel</button>
+      <button type="submit" class="button danger" value="ok" id="confirm-ok">OK</button>
+    </div>
   </form>
 </dialog>
 

@@ -249,7 +249,7 @@ class Syncer:
         """This server's view of a peer, for the status page."""
         entry = self.state.peers.setdefault(repr(peer), {
             "node": peer.name, "host": peer.host, "port": peer.port, "platform": peer.platform,
-            "last_sync": None, "last_match": None, "remote_version": None, "version_match": None, "error": None})
+            "last_sync": None, "last_match": None, "matched_seq": None, "remote_version": None, "version_match": None, "error": None})
         entry.update(last_attempt=int(self.clock()), **fields)
 
     async def sync_peer(self, peer, synced):
@@ -275,14 +275,15 @@ class Syncer:
                 log.debug("%r: %d user entries updated", peer, changed)
                 self.state.users_changed()
 
+        my_seq = self.state.store.latest_seq()  # what the version below covers
         my_version = self.state.window().version
         result = await self._get(peer.host, peer.port, "/cgi-bin/meshchat?action=messages_version")
         remote_version = result.body.strip() if result.status == 200 else b""
-        if remote_version and remote_version.decode("latin-1") == my_version:
+        if remote_version and remote_version.decode("latin-1") == self.state.window().version == my_version:
             synced[peer.name] = self.clock()
             self._peer_state(peer, True, "in sync")
             self._record(peer, remote_version=my_version, version_match=True, last_sync=int(self.clock()),
-                         last_match=int(self.clock()), error=None)
+                         last_match=int(self.clock()), matched_seq=my_seq, error=None)
             return
         self._record(peer, remote_version=remote_version.decode("latin-1") or None, version_match=False)
 

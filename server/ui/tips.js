@@ -40,7 +40,12 @@ export function initTips(fns) {
       event.stopPropagation();
     }
   }, true);
-  document.addEventListener("scroll", () => hide(), true);
+  // Only a scroll that moves the element away hides its tip (new messages
+  // scrolling the list must not close a tip on the composer).
+  document.addEventListener("scroll", (event) => {
+    const area = event.target === document ? document.documentElement : event.target;
+    if (shownFor && area.contains && area.contains(shownFor)) hide();
+  }, true);
   document.addEventListener("pointerdown", () => hide(), true);
 }
 

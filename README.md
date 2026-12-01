@@ -8,12 +8,14 @@ A MeshChat-compatible server in Python for any Linux host on an AREDN mesh (a Ra
 - Full history in SQLite, not just the newest 500 messages, with full-text search (text, call sign, node, dates, `from:CALL`)
 - New UI: light and dark themes, live updates (with polling fallback), unread counts, mobile layout, WCAG AA contrast, keyboard shortcuts
 - @mentions with call sign suggestions and a Mentions view
-- Pinned channels, message permalinks, a net check-in button, an admin banner
+- Replies (a quote line stock MeshChat shows as text), emoji picker and `:shortcodes:`, emoji reactions (on this server only)
+- Images: shrunk in the browser, stripped of location data, stored on this server and shared as a link
+- Pinned and muted channels, message permalinks, ✓✓ once every peer has your message, a net check-in button, an admin banner
 - Channel archive and purge on this server only, for admins (by address, optional password)
 - Sync status page, `/api/health` for monitors, net log export (CSV or text, UTC)
 - Every peer field is escaped (the stock UI allows stored XSS); the stock UI is off by default
 - Nightly SQLite backups
-- File sharing is off
+- MeshChat's own file sharing is off (images are shared as links instead)
 
 ## Requirements
 
@@ -66,6 +68,11 @@ To set an admin password, run `cd /opt/meshchat/server && python3 -m meshchat_se
 | `[http] app_dir` | `server/ui` | This server's UI files |
 | `[http] ui_dir` | `src/data/www/meshchat` | Stock UI files (and the alert sound) |
 | `[http] classic_ui` | `no` | Also serve the stock UI at `/meshchat/classic/` |
+| `[http] public_url` | `http://<node>.local.mesh:<port>` | How other stations reach this server (image links) |
+| `[images] uploads` | `yes` | Who may post images: `yes`, `admins` or `no` |
+| `[images] max_kb` | `600` | Largest image accepted |
+| `[images] max_total_mb` | `500` | Space all images may take |
+| `[images] dir` | `images/` next to the database | Where posted images are kept |
 | `[ui] max_message_length` | `1000` | Longest post from this UI |
 | `[ui] send_burst` | `5` | Posts per client address back to back |
 | `[ui] send_per_minute` | `20` | Sustained posts per minute per client address |
@@ -109,8 +116,9 @@ Every MeshChat node in the zone finds the server from that entry, and so does th
 
 - Syncs with stock MeshChat 2.18 peers. The wire protocol and the CGI actions are unchanged, and a regression test checks their output byte for byte.
 - Peers keep their newest 500 messages; this server keeps everything it has received.
-- Mentions are plain `@CALLSIGN` text, so stock MeshChat users see them as text.
-- Archive, purge, the banner and pinned channels exist only on this server; nothing about them is sent to peers.
+- Mentions are plain `@CALLSIGN` text and replies a first line `↪ CALL: quoted start…`, so stock MeshChat users see them as text.
+- A posted image travels as a link to this server; stock MeshChat shows the link.
+- Reactions, archive, purge, the banner and pinned channels exist only on this server; nothing about them is sent to peers.
 
 ## Backup and restore
 
@@ -127,6 +135,18 @@ sudo systemctl start meshchat-server
 ```
 
 Messages newer than the backup come back from peers on the next sync, as far as their 500-message windows reach.
+
+Posted images are copied to `backups/images/` at the same time. To restore them:
+
+```sh
+sudo cp -rp /var/lib/meshchat-server/backups/images/. /var/lib/meshchat-server/images/
+```
+
+The backups sit on the same disk as the database, so copy them to another machine now and then, for example from that machine (needs sudo for rsync on the server):
+
+```sh
+rsync -a --rsync-path="sudo rsync" atvrelay:/var/lib/meshchat-server/backups/ ~/meshchat-backups/
+```
 
 ## Removing messages from outside the zone
 

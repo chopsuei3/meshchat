@@ -11,6 +11,7 @@ import { api, ApiError, Live } from "./net.js";
 import { initTips, hide as hideTip } from "./tips.js";
 import { initPanes } from "./panes.js";
 import { openMenu, closeMenu } from "./menu.js";
+import { loadEmoji, emojiReady, replaceShortcodes, searchEmoji, codeFor, isJumbo, openPicker, closePicker } from "./emoji.js";
 
 const CALL_SIGN = /^[A-Za-z0-9/_.-]{1,32}$/;
 const CHANNEL = /^[^\s\x00-\x1f\x7f]{1,32}$/;
@@ -51,11 +52,15 @@ const S = {
   banner: null,
   admin: { allowed: false, password: false, active: false },
   favorites: store.get("favorites", []),
+  muted: store.get("muted", []),
   showArchived: store.get("showArchived", false),
   navOrder: [],
   newCount: 0,
+  replyTo: null, // { call, snippet } while composing a reply
+  attachment: null, // { blob, url, width, height } of an image to post
+  removedImages: new Set(),
   settings: { clock: store.get("clock", "local"), sound: store.get("sound", true),
-              timeDisplay: store.get("timeDisplay", "actual") },
+              timeDisplay: store.get("timeDisplay", "actual"), align: store.get("align", "left") },
 };
 let live = null;
 let renderQueued = null;
@@ -74,6 +79,11 @@ function icon(d) {
 }
 const ICON_LINK = "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1";
 const ICON_STAR = "m12 3 2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3 6.5 20.2l1-6.2L3 9.6l6.2-.9Z";
+const ICON_REPLY = "M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11";
+const ICON_SMILE = "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01";
+const ICON_TRASH = "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3";
+const ICON_MUTED = "M13 5 8 9H5v6h3l5 4V5ZM22 9l-6 6M16 9l6 6";
+const IMAGE_LINK = /^(?:https?:\/\/([^/]+))?\/meshchat\/i\/([0-9a-f]{16})\.jpg$/;
 
 function isChannel(view) {
   return typeof view === "string" && view !== MENTIONS;
@@ -96,9 +106,10 @@ function announce(text) {
 
 async function init() {
   wire();
-  initTips({ time: timeTip });
+  initTips({ time: timeTip, tick: tickTip });
   initPanes();
   clock.utc = S.settings.clock === "utc";
+  $("#messages").classList.toggle("mine-right", S.settings.align === "right");
   // No service worker: it needs HTTPS or localhost, and the mesh is plain HTTP.
   // Drop one an earlier version may have registered on localhost.
   if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
@@ -152,6 +163,7 @@ async function start(me) {
   S.sendChannel = isChannel(S.view) ? S.view : store.get("sendChannel", S.cfg.default_channel || "");
   loadDraft();
   renderBanner();
+  $("#image-btn").hidden = !(S.cfg.images && S.cfg.images.allowed);
   const link = PERMALINK.exec(location.hash);
   await Promise.all([link ? openPermalink(link[1]) : loadView(), loadUsers(), loadCallSigns()]);
   render("keep"); // mark up @mentions of call signs now known
@@ -451,14 +463,21 @@ function onEvent(name, data) {
   } else if (name === "status") {
     S.status = data;
     renderSyncPill();
+    updateTicks();
     if (!$("#status").hidden) loadStatus();
   } else if (name === "hello") {
     clock.sync(data.server_time);
     if (data.status) {
       S.status = data.status;
       renderSyncPill();
+      updateTicks();
     }
   } else if (name === "ping") clock.sync(data.server_time);
+  else if (name === "reactions") applyReactions(data.id, data.reactions);
+  else if (name === "image") {
+    S.removedImages.add(data.name);
+    render("keep");
+  }
   else if (name === "banner") {
     if (!S.banner || S.banner.epoch !== data.epoch || S.banner.text !== data.text) {
       S.banner = data;
@@ -490,7 +509,8 @@ function tickClock() {
 const sound = new Audio("/meshchat/alert.mp3");
 let lastSound = 0;
 
-function alertFor() {
+function alertFor(m) {
+  if (m && isMuted(m.channel) && !isMention(m)) return; // a muted channel stays quiet, unless you're mentioned
   if (S.settings.sound && Date.now() - lastSound > 2000) {
     lastSound = Date.now();
     sound.currentTime = 0;
@@ -569,6 +589,7 @@ function renderList(scroll) {
     frag.append(h("div", { class: "history-edge" }, S.loadingNewer ? "Loading newer messages…" : "Scroll down for newer messages"));
   }
   box.replaceChildren(frag);
+  observeLines();
   if (scroll === "older") box.scrollTop = box.scrollHeight - oldHeight + oldTop;
   else if (scroll === "divider") {
     const divider = $("#unread-divider");
@@ -630,21 +651,352 @@ function decorateMentions(el) {
   }
 }
 
+// The message without its reply line.
+function bodyText(m) {
+  return m.reply ? m.text.replace(/^[^\n]*\n/, "") : m.text;
+}
+
+// Links to images on this server become the pictures (same origin only).
+function sameServer(host) {
+  if (!host) return true;
+  if (host === location.host) return true;
+  try { return new URL(S.cfg.public_url).host === host; } catch { return false; }
+}
+
+function decorateImages(text, m) {
+  const names = [];
+  for (const a of text.querySelectorAll("a[href]")) {
+    const match = IMAGE_LINK.exec(a.getAttribute("href"));
+    if (!match || !sameServer(match[1])) continue;
+    const name = match[2];
+    names.push(name);
+    const prev = a.previousSibling;
+    if (prev && prev.nodeType === Node.TEXT_NODE) prev.data = prev.data.replace(/📷\s*$/u, "");
+    if (S.removedImages.has(name)) {
+      a.replaceWith(h("span", { class: "image-gone" }, "Image removed"));
+      continue;
+    }
+    const img = h("img", { class: "posted", src: `/meshchat/i/${name}.jpg`, alt: `Image from ${m.call_sign}`, loading: "lazy" });
+    img.addEventListener("error", () => img.closest("a")?.replaceWith(h("span", { class: "image-gone" }, "Image removed")));
+    a.classList.add("image-link");
+    a.replaceChildren(img);
+  }
+  return names;
+}
+
+function replyQuote(m) {
+  return h("button", { type: "button", class: "reply-quote",
+                       "data-tip": m.reply.id ? "Go to the message this answers." : "Look for the message this answers.",
+                       onclick: () => goToReply(m) },
+    icon(ICON_REPLY), h("strong", {}, m.reply.call), h("span", { class: "reply-snippet" }, m.reply.snippet));
+}
+
+function reactionsRow(m) {
+  return h("div", { class: "reactions" },
+    m.reactions.map((r) => {
+      const mine = r.calls.includes(S.me.call);
+      return h("button", { type: "button", class: "reaction" + (mine ? " mine" : ""), "aria-pressed": mine ? "true" : "false",
+                           "aria-label": `${r.emoji} ${r.calls.length}: ${r.calls.join(", ")}`, "data-tip": r.calls.join(", "),
+                           onclick: () => setReaction(m, r.emoji, !mine) },
+        h("span", { class: "r-emoji" }, r.emoji), h("span", { class: "r-count" }, String(r.calls.length)));
+    }),
+    h("button", { type: "button", class: "reaction add", "aria-label": "Add a reaction", "aria-haspopup": "dialog",
+                  "aria-expanded": "false", "data-tip": "React (seen on this server only).",
+                  onclick: (event) => openReactions(event.currentTarget, m) }, icon(ICON_SMILE)));
+}
+
 function lineElement(m, later) {
   const classes = ["line"];
   if (isMention(m)) classes.push("mention");
   if (m.seq === S.targetSeq) classes.push("target");
+  if (isJumbo(bodyText(m).trim())) classes.push("jumbo");
   const line = h("div", { class: classes.join(" "), "data-seq": m.seq, "data-id": m.id, tabindex: "-1" });
+  if (m.reply) line.append(replyQuote(m));
   const text = h("div", { class: "text" });
   text.innerHTML = m.html; // escaped and marked up by the server (render.py)
   decorateMentions(text);
+  const images = decorateImages(text, m);
+  if (isMine(m)) text.append(tickElement(m));
   line.append(text);
-  if (later) line.append(timeElement(m.epoch, "line-time", "clock"));
+  if (m.reactions && m.reactions.length) line.append(reactionsRow(m));
+  const admin = S.admin.active && images.length && !S.removedImages.has(images[0]);
   line.append(h("div", { class: "line-actions" },
+    later ? timeElement(m.epoch, "line-time", "clock") : null,
+    h("button", { type: "button", class: "icon-btn tiny", "aria-label": "React", "aria-haspopup": "dialog", "aria-expanded": "false",
+                  "data-tip": "React (seen on this server only).", onclick: (event) => openReactions(event.currentTarget, m) },
+      icon(ICON_SMILE)),
+    h("button", { type: "button", class: "icon-btn tiny", "aria-label": "Reply", "data-tip": "Reply to this message.",
+                  onclick: () => startReply(m) }, icon(ICON_REPLY)),
     h("button", { type: "button", class: "icon-btn tiny", "aria-label": "Copy link to this message",
                   "data-tip": "Copy a link to this message.", onclick: (event) => copyLink(m, event.currentTarget) },
-      icon(ICON_LINK))));
+      icon(ICON_LINK)),
+    admin ? h("button", { type: "button", class: "icon-btn tiny danger", "aria-label": "Remove the image",
+                          "data-tip": "Remove this image from the server (admins).", onclick: () => removeImage(images[0]) },
+      icon(ICON_TRASH)) : null));
   return line;
+}
+
+// -- delivery ticks: which peers have your message -----------------------------
+
+function tickState(m) {
+  const synced = S.status && S.status.synced;
+  if (!synced || !synced.length) return null;
+  const have = synced.filter((p) => m.seq <= p.seq).map((p) => p.node);
+  const missing = synced.filter((p) => m.seq > p.seq).map((p) => p.node);
+  return { all: !missing.length, have, missing };
+}
+
+function updateTick(el, m) {
+  const t = tickState(m);
+  el.hidden = !t;
+  if (!t) return;
+  el.classList.toggle("done", t.all);
+  el.textContent = t.all ? "✓✓" : "✓";
+  el.setAttribute("aria-label", t.all ? "On every peer" : "Not on every peer yet");
+}
+
+function tickElement(m) {
+  const el = h("span", { class: "tick", "data-seq": m.seq, "data-tip-fn": "tick", role: "img" });
+  updateTick(el, m);
+  return el;
+}
+
+function updateTicks() {
+  for (const el of document.querySelectorAll(".tick")) {
+    const m = S.messages.get(Number(el.dataset.seq));
+    if (m) updateTick(el, m);
+  }
+}
+
+function tickTip(el) {
+  const m = S.messages.get(Number(el.dataset.seq));
+  const t = m && tickState(m);
+  if (!t) return "";
+  if (t.all) return `On every peer: ${t.have.join(", ")}.`;
+  if (t.have.length) return `On ${t.have.join(", ")}; not yet on ${t.missing.join(", ")}.`;
+  return `Sent; ${t.missing.join(", ")} doesn't have it yet.`;
+}
+
+// -- reactions (kept on this server only) ----------------------------------------
+
+function applyReactions(id, reactions) {
+  let found = false;
+  for (const m of S.order) {
+    if (m.id === id) {
+      m.reactions = reactions;
+      found = true;
+    }
+  }
+  if (found) render("keep");
+}
+
+async function setReaction(m, emoji, on) {
+  try {
+    const data = await api.post("/api/react", { id: m.id, emoji, on, call_sign: S.me.call, client_id: S.me.id });
+    applyReactions(data.id, data.reactions);
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+function openReactions(anchor, m) {
+  openPicker(anchor, (emoji) => {
+    const mine = (m.reactions || []).some((r) => r.emoji === emoji && r.calls.includes(S.me.call));
+    if (!mine) setReaction(m, emoji, true);
+  }, { quick: true, label: "React" });
+}
+
+// -- replies -------------------------------------------------------------------------
+
+function snippetOf(m) {
+  const text = bodyText(m).replace(/\s+/g, " ").trim();
+  if (text.length <= 60) return text;
+  const cut = text.slice(0, 60);
+  const space = cut.lastIndexOf(" ");
+  return (space > 30 ? cut.slice(0, space) : cut) + "…";
+}
+
+function startReply(m) {
+  const snippet = snippetOf(m);
+  if (!snippet) return;
+  S.replyTo = { call: m.call_sign, snippet };
+  if (S.sendChannel !== m.channel) {
+    S.sendChannel = m.channel;
+    $("#new-channel").hidden = true;
+    renderSendChannels();
+    loadDraft();
+  }
+  $("#reply-call").textContent = m.call_sign;
+  $("#reply-snippet").textContent = snippet;
+  $("#replying").hidden = false;
+  $("#message").focus();
+}
+
+function cancelReply() {
+  S.replyTo = null;
+  $("#replying").hidden = true;
+}
+
+function goToReply(m) {
+  const target = m.reply.id && S.order.find((x) => x.id === m.reply.id);
+  if (target && !S.search) {
+    S.targetSeq = target.seq;
+    render("target");
+  } else if (m.reply.id) {
+    openPermalink(m.reply.id);
+  } else {
+    const words = m.reply.snippet.replace(/…$/, "").split(" ").slice(0, 4).join(" ").replace(/"/g, "");
+    $("#search").value = `from:${m.reply.call} "${words}"`;
+    runSearch($("#search").value);
+  }
+}
+
+// -- images ----------------------------------------------------------------------------
+
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("That file isn't a picture this browser can read."));
+    img.src = url;
+  });
+}
+
+// A JPEG small enough to post: at most 1280 px on a side, smaller and
+// coarser until it fits. Drawing it also drops its EXIF data.
+async function shrink(file, maxBytes) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await loadImage(url);
+    for (const [side, quality] of [[1280, 0.82], [1280, 0.7], [1024, 0.7], [800, 0.65], [640, 0.6]]) {
+      const scale = Math.min(1, side / Math.max(img.naturalWidth, img.naturalHeight));
+      const width = Math.max(1, Math.round(img.naturalWidth * scale));
+      const height = Math.max(1, Math.round(img.naturalHeight * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#ffffff"; // transparent areas of a PNG
+      ctx.fillRect(0, 0, width, height);
+      ctx.drawImage(img, 0, 0, width, height);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+      if (blob && blob.size <= maxBytes) return { blob, width, height };
+    }
+    throw new Error("The picture is too large, even shrunk.");
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function attachImage(file) {
+  if (!(S.cfg.images && S.cfg.images.allowed)) {
+    toast("Posting images isn't allowed here.");
+    return;
+  }
+  if (!file || !/^image\//.test(file.type)) {
+    toast("That isn't a picture.");
+    return;
+  }
+  clearAttachment();
+  $("#attach").hidden = false;
+  $("#attach-img").hidden = true;
+  $("#attach-info").textContent = "Preparing the picture…";
+  try {
+    const prepared = await shrink(file, S.cfg.images.max_kb * 1024);
+    S.attachment = { ...prepared, url: URL.createObjectURL(prepared.blob) };
+    $("#attach-img").src = S.attachment.url;
+    $("#attach-img").hidden = false;
+    $("#attach-info").textContent = `Picture, ${prepared.width}×${prepared.height}, ${Math.ceil(prepared.blob.size / 1024)} KB`;
+  } catch (e) {
+    clearAttachment();
+    toast(e.message);
+  }
+  updateComposer();
+}
+
+function clearAttachment() {
+  if (S.attachment) URL.revokeObjectURL(S.attachment.url);
+  S.attachment = null;
+  $("#attach").hidden = true;
+  $("#attach-img").removeAttribute("src");
+  $("#image-file").value = "";
+  updateComposer();
+}
+
+async function removeImage(name) {
+  const ok = await confirmDialog("Remove this image?", "It is deleted from this server and can't be posted again. "
+                                 + "The message that links it stays.", "Remove");
+  if (!ok) return;
+  try {
+    await api.post("/api/admin/image", { name, delete: true });
+    S.removedImages.add(name);
+    render("keep");
+    toast("Image removed");
+  } catch (e) {
+    toast(e.message);
+    if (e.status === 401 || e.status === 403) refreshAdmin();
+  }
+}
+
+function confirmDialog(title, text, okLabel) {
+  const dialog = $("#confirm-dialog");
+  $("#confirm-title").textContent = title;
+  $("#confirm-text").textContent = text;
+  $("#confirm-ok").textContent = okLabel || "OK";
+  dialog.returnValue = "";
+  dialog.showModal();
+  return new Promise((resolve) => dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true }));
+}
+
+// -- read as it scrolls into view ---------------------------------------------------
+
+let seenObserver = null;
+let seenTimer = null;
+
+function observeLines() {
+  if (typeof IntersectionObserver === "undefined") return;
+  if (!seenObserver) seenObserver = new IntersectionObserver(onSeen, { root: $("#messages"), threshold: 0.6 });
+  seenObserver.disconnect();
+  if (S.search || !S.read) return;
+  for (const el of $("#messages").querySelectorAll(".line")) {
+    const m = S.messages.get(Number(el.dataset.seq));
+    if (m && (isUnread(m, S.read) || S.mentionUnread.has(m.seq))) seenObserver.observe(el);
+  }
+}
+
+function noteSeen(m) {
+  if (isMine(m)) return false;
+  let changed = S.mentionUnread.delete(m.seq);
+  if (S.view === MENTIONS) {
+    if (m.seq > S.read.mentions) {
+      S.read.mentions = m.seq;
+      changed = true;
+    }
+  } else if (m.seq > readMark(m.channel)) {
+    S.read.channels[m.channel || ""] = m.seq;
+    const channel = S.channels.get(m.channel);
+    if (m.channel && channel && channel.unread) channel.unread -= 1;
+    else if (!m.channel && S.noneUnread) S.noneUnread -= 1;
+    changed = true;
+  }
+  return changed;
+}
+
+function onSeen(entries) {
+  if (document.visibilityState !== "visible" || S.search || !S.read) return;
+  let changed = false;
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    seenObserver.unobserve(entry.target);
+    const m = S.messages.get(Number(entry.target.dataset.seq));
+    if (m && noteSeen(m)) changed = true;
+  }
+  if (!changed) return;
+  store.set("read", S.read);
+  renderChannels();
+  setTitle();
+  clearTimeout(seenTimer);
+  seenTimer = setTimeout(refreshChannels, 3000); // the exact counts
 }
 
 function refreshTimes() {
@@ -656,14 +1008,28 @@ function refreshTimes() {
 
 // -- channel list ------------------------------------------------------------------
 
+function isMuted(name) {
+  return Boolean(name) && S.muted.includes(name);
+}
+
 function totalUnread() {
   let total = S.noneUnread;
-  for (const c of S.channels.values()) if (!c.archived) total += c.unread || 0;
+  for (const c of S.channels.values()) if (!c.archived && !isMuted(c.name)) total += c.unread || 0;
   return total;
 }
 
-function unreadBadge(count, label) {
-  return count ? h("span", { class: "unread", "aria-label": `${count} ${label}` }, count > 99 ? "99+" : String(count)) : null;
+function unreadBadge(count, label, muted) {
+  return count ? h("span", { class: "unread" + (muted ? " muted" : ""), "aria-label": `${count} ${label}` },
+                   count > 99 ? "99+" : String(count)) : null;
+}
+
+function toggleMute(name) {
+  const muted = isMuted(name);
+  S.muted = muted ? S.muted.filter((n) => n !== name) : [...S.muted, name];
+  store.set("muted", S.muted);
+  renderChannels();
+  setTitle();
+  toast(muted ? `#${name} unmuted` : `#${name} muted: no sound, and not counted in the tab title`);
 }
 
 function viewItem(view, label, mark, unread, unreadLabel, tip) {
@@ -677,14 +1043,17 @@ function viewItem(view, label, mark, unread, unreadLabel, tip) {
 
 function channelItem(c) {
   const fav = S.favorites.includes(c.name); // an archived pinned channel stays under Pinned, so it is labeled
-  return h("li", { class: c.archived ? "archived" : "" },
+  const muted = isMuted(c.name);
+  return h("li", { class: (c.archived ? "archived" : "") + (muted ? " muted" : "") },
     h("button", { type: "button", class: "ch-main", "aria-current": S.view === c.name ? "true" : "false",
-                  "data-tip": c.archived ? "Archived on this server; a new message brings it back." : null,
+                  "data-tip": c.archived ? "Archived on this server; a new message brings it back."
+                    : muted ? "Muted in this browser: no sound, and not counted in the tab title." : null,
                   onclick: () => switchView(c.name) },
       h("span", { class: "hash", "aria-hidden": "true" }, "#"),
       h("span", { class: "ch-name" }, c.name),
+      muted ? h("span", { class: "muted-icon", role: "img", "aria-label": "muted" }, icon(ICON_MUTED)) : null,
       c.archived && fav ? h("span", { class: "ch-flag" }, "archived") : null,
-      unreadBadge(c.archived ? 0 : c.unread, "unread"),
+      unreadBadge(c.archived ? 0 : c.unread, "unread", muted),
       !c.unread || c.archived ? h("span", { class: "ch-count", "aria-label": `${c.count} messages` }, String(c.count)) : null),
     h("button", { type: "button", class: "star" + (fav ? " on" : ""), "aria-pressed": fav ? "true" : "false",
                   "aria-label": `Pin #${c.name} to the top`, "data-tip": fav ? "Pinned to the top (in this browser)." : "Pin to the top (in this browser).",
@@ -790,6 +1159,7 @@ function openChannelMenu() {
   const fav = S.favorites.includes(name);
   openMenu($("#channel-menu"), [
     { label: fav ? "Unpin from the top" : "Pin to the top", onSelect: () => toggleFavorite(name) },
+    { label: isMuted(name) ? `Unmute #${name}` : `Mute #${name}`, onSelect: () => toggleMute(name) },
     admin.active ? { label: channel.archived ? `Unarchive #${name}` : `Archive #${name}`,
                      onSelect: () => setArchived(name, !channel.archived) } : null,
     admin.active ? { label: "Purge old messages…", danger: true, onSelect: () => openPurge(name) } : null,
@@ -1049,12 +1419,15 @@ function renderStatus(s) {
     : card("Discovery (sysinfo.json)", d.ok ? "Reachable" : d.ok === false ? "Unreachable" : "Waiting",
            (d.ok === false && d.error ? d.error + " · " : "") + `${d.host}:${d.port}${d.path || ""}`
            + (d.last_ok ? ` · last answer ${relative(d.last_ok)}` : ""), d.ok ? "ok" : d.ok === false ? "bad" : "");
-  $("#status-cards").replaceChildren(
+  $("#status-cards").replaceChildren(...[
     card("Peers", s.peers ? `In sync with ${s.in_sync} of ${s.peers}` : "No peers", "Same messages_version as this server", syncKind),
     discovery,
     card("Messages", s.messages_stored.toLocaleString(), `${s.window_size} in the sync window · version ${s.version} · search: ${s.search}`),
+    s.images ? card("Images", s.images.count.toLocaleString(),
+                    `${(s.images.bytes / 1048576).toFixed(1)} of ${Math.round(s.images.limit / 1048576)} MB · posting: `
+                    + ({ yes: "anyone", admins: "admins only", no: "off" }[s.images.uploads] || s.images.uploads)) : null,
     card("This server", s.node, `${s.zone} · ${s.platform} · MeshChat ${s.app_version} · up since ${stamp(s.started)}`
-         + ` · ${s.stream_clients} live · you connect from ${s.client_address}`));
+         + ` · ${s.stream_clients} live · you connect from ${s.client_address}`)].filter(Boolean));
 
   const peers = s.peer_list || [];
   $("#peer-table").replaceChildren(
@@ -1109,7 +1482,7 @@ function updateComposer() {
   count.textContent = `${length}/${max}`;
   count.classList.toggle("over", length > max);
   count.setAttribute("aria-label", `${length} of ${max} characters`);
-  $("#send").disabled = !area.value.trim() || length > max;
+  $("#send").disabled = (!area.value.trim() && !S.attachment) || length > max;
 }
 
 function postMessage(text, channel, id) {
@@ -1118,11 +1491,28 @@ function postMessage(text, channel, id) {
 
 let pendingId = null;
 
+// The text that is posted: :shortcodes: as emoji, a reply's quote line
+// first and an image's link last.
+async function outgoingText(typed) {
+  let text = typed;
+  if (/:[a-z0-9_+-]+:/.test(text)) {
+    try {
+      await loadEmoji();
+      text = replaceShortcodes(text);
+    } catch { /* sent as typed */ }
+  }
+  if (S.attachment) {
+    const up = await api.upload("/api/upload", S.attachment.blob, { call_sign: S.me.call });
+    text = text.trim() ? `${text}\n📷 ${up.url}` : `📷 ${up.url}`;
+  }
+  if (S.replyTo) text = `↪ ${S.replyTo.call}: ${S.replyTo.snippet}\n${text}`;
+  return text;
+}
+
 async function send(event) {
   event.preventDefault();
   const area = $("#message");
-  const text = area.value;
-  if (!text.trim()) return;
+  if (!area.value.trim() && !S.attachment) return;
   let channel = S.sendChannel;
   if (channel === NEW_CHANNEL) {
     channel = $("#new-channel").value.trim();
@@ -1135,12 +1525,20 @@ async function send(event) {
   showError("");
   closeSuggest();
   $("#send").disabled = true;
+  if (S.attachment) $("#attach-info").textContent = "Sending the picture…";
   pendingId = pendingId || randomId(8, HEX);
   try {
+    const text = await outgoingText(area.value);
+    const max = S.cfg.max_message_length;
+    if (Array.from(text).length > max) {
+      throw new ApiError(`With the reply line and the picture's link the message is over ${max} characters; shorten it.`, 400);
+    }
     const data = await postMessage(text, channel, pendingId);
     pendingId = null;
     area.value = "";
     saveDraft();
+    cancelReply();
+    clearAttachment();
     if (S.sendChannel === NEW_CHANNEL) {
       $("#new-channel").value = "";
       $("#new-channel").hidden = true;
@@ -1154,10 +1552,26 @@ async function send(event) {
   } catch (e) {
     if (e instanceof ApiError && e.status && e.status !== 409) pendingId = null;
     showError(e.message);
+    if (S.attachment) $("#attach-info").textContent = "Not sent yet";
   } finally {
     updateComposer();
     area.focus();
   }
+}
+
+// Text typed or picked goes in where the caret was (remembered when the
+// emoji picker took the focus).
+let savedCaret = null;
+function insertAtCaret(text) {
+  const area = $("#message");
+  const start = savedCaret ? savedCaret[0] : area.value.length;
+  const end = savedCaret ? savedCaret[1] : area.value.length;
+  savedCaret = null;
+  area.value = area.value.slice(0, start) + text + area.value.slice(end);
+  area.focus();
+  area.selectionStart = area.selectionEnd = start + text.length;
+  updateComposer();
+  saveDraft();
 }
 
 function insertMention(call) {
@@ -1179,6 +1593,7 @@ function insertMention(call) {
 // @ suggestions: active users first, then everyone who has posted.
 const suggest = { open: false, items: [], active: 0, start: 0 };
 const MENTION_BEFORE = /(^|[^A-Za-z0-9_@./:-])@([A-Za-z0-9/-]{0,32})$/;
+const EMOJI_BEFORE = /(^|[\s(])[:]([a-z0-9_+-]{2,30})$/i; // ":thu", not "10:30" or "http://"
 
 function candidates(prefix) {
   const seen = new Set([S.me.call]);
@@ -1204,19 +1619,36 @@ function updateSuggest() {
     closeSuggest();
     return;
   }
-  const m = MENTION_BEFORE.exec(area.value.slice(0, area.selectionStart));
-  const items = m ? candidates(m[2].toUpperCase()) : [];
+  const before = area.value.slice(0, area.selectionStart);
+  const m = MENTION_BEFORE.exec(before);
+  const colon = EMOJI_BEFORE.exec(before);
+  let items = [];
+  let typed = "";
+  if (m) {
+    items = candidates(m[2].toUpperCase());
+    typed = m[2];
+  } else if (colon) {
+    if (!emojiReady()) {
+      loadEmoji().then(updateSuggest).catch(() => {});
+      closeSuggest();
+      return;
+    }
+    const query = colon[2].toLowerCase();
+    items = searchEmoji(query, 8).map((entry) => ({ emoji: entry.ch, code: codeFor(entry, query) }));
+    typed = colon[2];
+  }
   if (!items.length) {
     closeSuggest();
     return;
   }
   const wasOpen = suggest.open;
   suggest.items = items;
-  suggest.start = area.selectionStart - m[2].length - 1;
+  suggest.start = area.selectionStart - typed.length - 1;
   suggest.active = Math.min(suggest.active, items.length - 1);
   suggest.open = true;
   renderSuggest();
-  if (!wasOpen) announce(`${items.length} call sign suggestion${items.length === 1 ? "" : "s"}; up and down to choose, Enter to insert.`);
+  const kind = m ? "call sign" : "emoji";
+  if (!wasOpen) announce(`${items.length} ${kind} suggestion${items.length === 1 ? "" : "s"}; up and down to choose, Enter to insert.`);
 }
 
 function renderSuggest() {
@@ -1227,8 +1659,10 @@ function renderSuggest() {
       event.preventDefault(); // keep the focus in the message box
       acceptSuggest(i);
     },
-  }, h("span", { class: "presence " + (item.presence || "none"), "aria-hidden": "true" }), item.call,
-     item.presence ? h("span", { class: "s-note" }, item.presence) : null)));
+  }, ...(item.emoji
+    ? [h("span", { class: "s-emoji", "aria-hidden": "true" }, item.emoji), `:${item.code}:`]
+    : [h("span", { class: "presence " + (item.presence || "none"), "aria-hidden": "true" }), item.call,
+       item.presence ? h("span", { class: "s-note" }, item.presence) : null]))));
   list.hidden = false;
   $("#message").setAttribute("aria-activedescendant", "suggest-" + suggest.active);
 }
@@ -1247,7 +1681,7 @@ function acceptSuggest(index) {
   const item = suggest.items[index];
   if (!item) return;
   const caret = area.selectionStart;
-  const text = `@${item.call} `;
+  const text = item.emoji || `@${item.call} `;
   area.value = area.value.slice(0, suggest.start) + text + area.value.slice(caret);
   area.selectionStart = area.selectionEnd = suggest.start + text.length;
   closeSuggest();
@@ -1476,6 +1910,7 @@ function openSettings(focusAdmin) {
   for (const input of dialog.querySelectorAll("input[name=theme]")) input.checked = input.value === window.mcThemePref();
   for (const input of dialog.querySelectorAll("input[name=clock]")) input.checked = input.value === S.settings.clock;
   for (const input of dialog.querySelectorAll("input[name=time-display]")) input.checked = input.value === S.settings.timeDisplay;
+  for (const input of dialog.querySelectorAll("input[name=align]")) input.checked = input.value === S.settings.align;
   $("#sound").checked = S.settings.sound;
   const select = $("#export-channel");
   select.replaceChildren(h("option", { value: "*" }, "All channels"), h("option", { value: "" }, "No channel"),
@@ -1541,7 +1976,11 @@ function onKey(event) {
     $("#search").focus();
     $("#search").select();
   } else if (event.key === "Escape") {
-    if (closeMenu(true) || closeSuggest()) return;
+    if (closeMenu(true) || closePicker(true) || closeSuggest()) return;
+    if (S.replyTo && event.target === $("#message")) {
+      cancelReply();
+      return;
+    }
     closeDrawers();
   } else if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
     if (dialogOpen || !S.me) return;
@@ -1608,6 +2047,50 @@ function wire() {
     loadDraft();
   });
   $("#checkin").addEventListener("click", openCheckin);
+  $("#reply-cancel").addEventListener("click", () => {
+    cancelReply();
+    area.focus();
+  });
+  $("#emoji-btn").addEventListener("pointerdown", () => {
+    if (document.activeElement === area) savedCaret = [area.selectionStart, area.selectionEnd];
+  });
+  $("#emoji-btn").addEventListener("click", (event) => {
+    if (!savedCaret && document.activeElement === area) savedCaret = [area.selectionStart, area.selectionEnd];
+    openPicker(event.currentTarget, insertAtCaret, { label: "Emoji" });
+  });
+  $("#image-btn").addEventListener("click", () => $("#image-file").click());
+  $("#image-file").addEventListener("change", (event) => {
+    const file = event.target.files && event.target.files[0];
+    if (file) attachImage(file);
+  });
+  $("#attach-remove").addEventListener("click", () => {
+    clearAttachment();
+    area.focus();
+  });
+  area.addEventListener("paste", (event) => {
+    const file = Array.from((event.clipboardData && event.clipboardData.files) || []).find((f) => /^image\//.test(f.type));
+    if (file && S.cfg.images && S.cfg.images.allowed) {
+      event.preventDefault();
+      attachImage(file);
+    }
+  });
+  const main = $("#main");
+  const hasFile = (event) => event.dataTransfer && Array.from(event.dataTransfer.types || []).includes("Files");
+  main.addEventListener("dragover", (event) => {
+    if (!hasFile(event) || !(S.cfg && S.cfg.images && S.cfg.images.allowed)) return;
+    event.preventDefault();
+    main.classList.add("dropping");
+  });
+  main.addEventListener("dragleave", (event) => {
+    if (!main.contains(event.relatedTarget)) main.classList.remove("dropping");
+  });
+  main.addEventListener("drop", (event) => {
+    main.classList.remove("dropping");
+    if (!hasFile(event)) return;
+    event.preventDefault();
+    const file = Array.from(event.dataTransfer.files).find((f) => /^image\//.test(f.type));
+    if (file) attachImage(file);
+  });
   $("#checkin-dialog").addEventListener("close", () => {
     if ($("#checkin-dialog").returnValue === "ok") checkIn();
   });
@@ -1698,6 +2181,10 @@ function wire() {
       clock.utc = t.value === "utc";
       render("keep");
       renderUsers();
+    } else if (t.name === "align") {
+      S.settings.align = t.value;
+      store.set("align", t.value);
+      $("#messages").classList.toggle("mine-right", t.value === "right");
     } else if (t.name === "time-display") {
       S.settings.timeDisplay = t.value;
       store.set("timeDisplay", t.value);

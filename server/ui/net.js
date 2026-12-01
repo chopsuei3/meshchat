@@ -11,18 +11,19 @@ export class ApiError extends Error {
   }
 }
 
-async function call(method, path, params, body) {
+async function call(method, path, params, body, contentType) {
   const url = new URL(path, location.origin);
   for (const [key, value] of Object.entries(params || {})) {
     if (value != null) url.searchParams.set(key, String(value));
   }
+  const raw = contentType !== undefined; // body is a Blob sent as it is
   let response;
   try {
     response = await fetch(url, {
       method,
       headers: body === undefined ? { Accept: "application/json" }
-                                  : { Accept: "application/json", "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
+                                  : { Accept: "application/json", "Content-Type": raw ? contentType : "application/json" },
+      body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
       cache: "no-store",
       credentials: "same-origin",
     });
@@ -41,9 +42,10 @@ async function call(method, path, params, body) {
 export const api = {
   get: (path, params) => call("GET", path, params),
   post: (path, body, params) => call("POST", path, params, body),
+  upload: (path, blob, params) => call("POST", path, params, blob, blob.type || "application/octet-stream"),
 };
 
-const EVENTS = ["hello", "message", "users", "status", "ping", "reset", "banner", "channels"];
+const EVENTS = ["hello", "message", "users", "status", "ping", "reset", "banner", "channels", "reactions", "image"];
 const POLL_EVERY = 15000;
 const PROBE_EVERY = 60000;
 

@@ -42,7 +42,7 @@ class WebApiCase(unittest.TestCase):
         self.state = State(self.cfg, self.store)
         self.state._DEBOUNCE = {"users": 0.05, "status": 0.05}
         self.api = Api(self.cfg, self.store, self.state)
-        self.server = HttpServer(self.api.handle, "127.0.0.1", 0)
+        self.server = HttpServer(self.api.handle, "127.0.0.1", 0, body_limits=self.api.body_limits())
         self.loop.run_until_complete(self.server.start())
         self.port = self.server.sockets[0].getsockname()[1]
         self.saved = (webapi.HEARTBEAT, webapi.PRESENCE_EVERY)

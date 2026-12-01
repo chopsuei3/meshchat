@@ -72,6 +72,7 @@ REASONS = {
     500: "Internal Server Error",
     501: "Not Implemented",
     503: "Service Unavailable",
+    507: "Insufficient Storage",
 }
 
 MAX_LINE = 8192
@@ -130,6 +131,8 @@ class StreamResponse(Response):
 
 
 STREAM_WRITE_TIMEOUT = 30
+LARGE_BODIES = 2  # requests with bodies over max_body read at the same time
+LARGE_BODY_TIMEOUT = 300
 
 
 class _BadRequest(Exception):
@@ -139,12 +142,16 @@ class _BadRequest(Exception):
 
 
 class HttpServer:
-    def __init__(self, handler, host, port, max_body=65536, max_connections=256):
+    def __init__(self, handler, host, port, max_body=65536, max_connections=256, body_limits=None):
         self.handler = handler
         self.host = host
         self.port = port
         self.max_body = max_body
+        # Paths that may send more (image uploads), and how much; at most
+        # LARGE_BODIES of those are read at once, to bound memory.
+        self.body_limits = dict(body_limits or {})
         self.max_connections = max_connections
+        self._large = None
         self._slots = None
         self._server = None
         self._closing = False
@@ -154,6 +161,7 @@ class HttpServer:
     async def start(self):
         # Created here so it belongs to the running loop (Python 3.8/3.9 bind at creation).
         self._slots = asyncio.Semaphore(self.max_connections)
+        self._large = asyncio.Semaphore(LARGE_BODIES)
         self._server = await asyncio.start_server(self._connection, self.host, self.port, limit=MAX_LINE * 2)
         return self._server
 
@@ -215,7 +223,14 @@ class HttpServer:
             timeout = FIRST_REQUEST_TIMEOUT if count == 0 else KEEPALIVE_TIMEOUT
             self._idle.add(task)
             try:
-                request = await asyncio.wait_for(self._read_request(reader, writer, peer), timeout)
+                head = await asyncio.wait_for(self._read_request(reader, writer, peer), timeout)
+                if head is None:
+                    return
+                request, length = head
+                if length:
+                    # A large upload over a slow radio link gets longer than the request timeout.
+                    await asyncio.wait_for(self._read_body(reader, writer, request, length),
+                                           LARGE_BODY_TIMEOUT if length > self.max_body else timeout)
             except asyncio.TimeoutError:
                 return
             except _BadRequest as e:
@@ -224,8 +239,6 @@ class HttpServer:
                 return
             finally:
                 self._idle.discard(task)
-            if request is None:
-                return
             try:
                 response = await self.handler(request)
             except Exception:
@@ -267,17 +280,27 @@ class HttpServer:
         if "transfer-encoding" in headers:
             raise _BadRequest(501)
         length = headers.get("content-length", "")
-        if length:
-            if not length.isdigit():
-                raise _BadRequest(400)
-            length = int(length)
-            if length > self.max_body:
-                request.body_too_large = True
-            elif length:
-                if "100-continue" in headers.get("expect", "").lower():
+        if not length:
+            return request, 0
+        if not length.isdigit():
+            raise _BadRequest(400)
+        length = int(length)
+        if length > self.body_limits.get(request.path, self.max_body):
+            request.body_too_large = True
+            return request, 0
+        return request, length
+
+    async def _read_body(self, reader, writer, request, length):
+        expect = "100-continue" in request.header("expect").lower()
+        if length > self.max_body:
+            async with self._large:
+                if expect:
                     writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
                 request.body = await reader.readexactly(length)
-        return request
+        else:
+            if expect:
+                writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            request.body = await reader.readexactly(length)
 
     async def _readline(self, reader):
         try:

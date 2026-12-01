@@ -61,13 +61,15 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import time
 from urllib.parse import parse_qsl, urlsplit
 
-from . import SERVER_VERSION, events, protocol, render
+from . import SERVER_VERSION, events, images, protocol, render
 from .admin import Admin, verify_password
+from .config import image_dir, public_url
 from .http import Response, StreamResponse
 
 log = logging.getLogger("meshchat.webapi")
@@ -93,6 +95,8 @@ PRESENCE_EVERY = 15  # seconds between presence updates while a stream is open
 EXPORT_MAX = 100000
 BANNER_MAX = 500
 MENTIONS_MAX = 200  # unread mentions listed at most
+REACTION_KINDS_MAX = 20  # different emoji on one message
+REACTIONS_PER_CALL = 10  # reactions one call sign can put on one message
 
 _JSON_HEADERS = (("Content-Type", "application/json; charset=utf-8"), ("Cache-Control", "no-store"),
                  ("X-Content-Type-Options", "nosniff"))
@@ -217,7 +221,10 @@ class WebApi:
         self.limiter = RateLimiter(cfg.send_burst, cfg.send_per_minute)
         self.admin = Admin(cfg)
         self.login_limiter = RateLimiter(5, 5)
+        self.react_limiter = RateLimiter(20, 60)
+        self.upload_limiter = RateLimiter(4, 12)
         self._call_signs = (None, None)
+        self._emoji = None
         self.routes = {
             "/api/config": {"GET": self.config},
             "/api/messages": {"GET": self.messages},
@@ -229,6 +236,8 @@ class WebApi:
             "/api/status": {"GET": self.status},
             "/api/health": {"GET": self.health},
             "/api/send": {"POST": self.send},
+            "/api/react": {"POST": self.react},
+            "/api/upload": {"POST": self.upload},
             "/api/stream": {"GET": self.stream},
             "/api/poll": {"GET": self.poll},
             "/api/export": {"GET": self.export},
@@ -237,6 +246,7 @@ class WebApi:
             "/api/admin/archive": {"POST": self.admin_archive},
             "/api/admin/purge": {"GET": self.admin_purge, "POST": self.admin_purge},
             "/api/admin/banner": {"POST": self.admin_banner},
+            "/api/admin/image": {"POST": self.admin_image},
         }
 
     async def handle(self, req):
@@ -250,7 +260,8 @@ class WebApi:
                 raise ApiError(405, "%s takes %s" % (req.path, " or ".join(sorted(methods))),
                                [("Allow", ", ".join(allow))])
             if req.body_too_large:
-                raise ApiError(413, "the request body is too large")
+                raise ApiError(413, "the image is larger than %d KB" % self.cfg.image_max_kb
+                               if req.path == "/api/upload" else "the request body is too large")
             if req.method == "POST" and not same_origin(req):
                 raise ApiError(403, "requests from pages on other sites are refused")
             result = handler(req, Query(req.query))
@@ -303,8 +314,34 @@ class WebApi:
             self.api.touch_local_user({"call_sign": call_sign.encode(), "id": client_id.encode(),
                                        "epoch": str(self.state.now()).encode()})
 
+    def ui_messages(self, rows):
+        """Message objects for the UI, with their reactions (kept on this server)."""
+        messages = [render.ui_message(row) for row in rows]
+        reactions = self.store.reactions_for([m["id"] for m in messages]) if messages else {}
+        for m in messages:
+            m["reactions"] = reactions.get(m["id"], [])
+        return messages
+
+    def emoji_set(self):
+        """The emoji a reaction may be: those in the UI's emoji list."""
+        if self._emoji is None:
+            try:
+                with open(os.path.join(self.cfg.app_dir, "emoji.json"), encoding="utf-8") as f:
+                    data = json.load(f)
+                self._emoji = {entry[0] for group in data["groups"] for entry in group["emoji"]}
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as e:
+                log.warning("no emoji list for reactions (%s)", e)
+                self._emoji = set()
+        return self._emoji
+
+    def image_policy(self, req):
+        """Whether this request may post images: {"uploads", "allowed", "max_kb"}."""
+        mode = self.cfg.images
+        allowed = mode == "yes" or (mode == "admins" and self.admin.is_admin(req))
+        return {"uploads": mode, "allowed": allowed, "max_kb": self.cfg.image_max_kb}
+
     def page(self, rows, req, limit, **extra):
-        messages = [render.ui_message(row) for row in rows[:limit]]
+        messages = self.ui_messages(rows[:limit])
         more = len(rows) > limit
         data = {"server_time": self.state.now(), "latest_seq": self.store.latest_seq(), "messages": messages,
                 "more": more, "before": "%s:%d" % (messages[-1]["epoch"], messages[-1]["seq"]) if more else None}
@@ -324,6 +361,7 @@ class WebApi:
             "nets_channel": cfg.nets_channel, "window_size": cfg.window_size,
             "auto_archive_days": cfg.auto_archive_days, "purge_min_age_days": cfg.purge_min_age_days,
             "banner": self.state.banner(), "admin": self.admin.describe(req),
+            "images": self.image_policy(req), "public_url": public_url(cfg),
         })
 
     def messages(self, req, q):
@@ -335,7 +373,7 @@ class WebApi:
         if after is None:
             return self.page(self.store.ui_page(channel, q.cursor(), limit + 1, mention, call), req, limit)
         rows = self.store.ui_newer(channel, after, limit + 1, mention, call)
-        messages = [render.ui_message(row) for row in rows[:limit]]
+        messages = self.ui_messages(rows[:limit])
         return self.json({"server_time": self.state.now(), "latest_seq": self.store.latest_seq(),
                           "messages": messages, "more": len(rows) > limit,
                           "after": "%s:%d" % (messages[-1]["epoch"], messages[-1]["seq"]) if messages else None}, req)
@@ -347,7 +385,7 @@ class WebApi:
         row = self.store.ui_by_id(msg_id)
         if row is None:
             raise ApiError(404, "that message is not on this server")
-        return self.json({"server_time": self.state.now(), "message": render.ui_message(row)}, req)
+        return self.json({"server_time": self.state.now(), "message": self.ui_messages([row])[0]}, req)
 
     def search(self, req, q):
         text = q.get("q", "").strip()
@@ -463,6 +501,74 @@ class WebApi:
         self.touch(presence)
         return self.json({"message": render.ui_message(self.store.ui_by_id(msg_id))})
 
+    def react(self, req, q):
+        """{"id", "emoji", "call_sign", "on"}: add or take back a reaction.
+        Reactions stay on this server; peers never see them."""
+        data = self.body(req)
+        call_sign = valid_call_sign(data.get("call_sign"))
+        msg_id = data.get("id")
+        if not isinstance(msg_id, str) or not ANY_MESSAGE_ID.match(msg_id):
+            raise ApiError(400, "id must be a message id")
+        emoji = data.get("emoji")
+        if not isinstance(emoji, str) or emoji not in self.emoji_set():
+            raise ApiError(400, "pick a reaction from the emoji list")
+        on = data.get("on", True)
+        if not isinstance(on, bool):
+            raise ApiError(400, "on must be true or false")
+        if self.store.ui_by_id(msg_id) is None:
+            raise ApiError(404, "that message is not on this server")
+        allowed, wait = self.react_limiter.take(client_key(req))
+        if not allowed:
+            raise ApiError(429, "too many reactions; wait %d s" % wait, [("Retry-After", str(wait))])
+        if on:
+            current = self.store.reactions_for([msg_id]).get(msg_id, [])
+            kinds, mine = self.store.reaction_counts(msg_id, call_sign)
+            if mine >= REACTIONS_PER_CALL:
+                raise ApiError(400, "that's enough reactions from you on one message")
+            if kinds >= REACTION_KINDS_MAX and all(r["emoji"] != emoji for r in current):
+                raise ApiError(400, "this message has all the different reactions it can take")
+        self.store.set_reaction(msg_id, call_sign, emoji, on, self.state.now())
+        reactions = self.store.reactions_for([msg_id]).get(msg_id, [])
+        self.state.hub.publish("reactions", {"id": msg_id, "reactions": reactions})
+        return self.json({"id": msg_id, "reactions": reactions})
+
+    def upload(self, req, q):
+        """An image for a message, as image/jpeg (?call_sign=). It is stored
+        here; the reply gives the link to put in the message."""
+        if self.cfg.images == "no":
+            raise ApiError(403, "posting images is turned off on this server")
+        if self.cfg.images == "admins":
+            self.require_admin(req)
+        call_sign = valid_call_sign(q.get("call_sign"))
+        if "image/jpeg" not in req.header("content-type").lower():
+            raise ApiError(415, "send the image as image/jpeg")
+        if not req.body:
+            raise ApiError(400, "no image was sent")
+        allowed, wait = self.upload_limiter.take(client_key(req))
+        if not allowed:
+            raise ApiError(429, "too many images; wait %d s" % wait, [("Retry-After", str(wait))])
+        try:
+            data, (width, height) = images.clean_jpeg(req.body)
+        except images.ImageError as e:
+            raise ApiError(400, str(e))
+        name = images.name_for(data)
+        known = self.store.image(name)
+        if known and known["deleted"]:
+            raise ApiError(403, "an admin removed this image; it can't be posted again")
+        if not known and self.store.image_bytes() + len(data) > self.cfg.image_total_mb * 1024 * 1024:
+            raise ApiError(507, "this server has no room for more images; ask an admin")
+        try:
+            images.save(image_dir(self.cfg), data)
+        except OSError as e:
+            log.error("could not save image %s: %s", name, e)
+            raise ApiError(500, "the image could not be saved")
+        if self.store.add_image(name, call_sign, client_key(req), len(data), self.state.now()):
+            log.info("image %s (%d KB, %dx%d) from %s at %s", name, len(data) // 1024, width, height, call_sign,
+                     client_key(req))
+        path = images.PATH + name + ".jpg"
+        return self.json({"name": name, "path": path, "url": public_url(self.cfg) + path, "width": width,
+                          "height": height, "size": len(data)})
+
     def stream(self, req, q):
         presence = self.presence(q.get("call_sign"), q.get("id"))
         latest = self.store.latest_seq()
@@ -485,9 +591,9 @@ class WebApi:
                 yield events.RESET[1]  # the client reloads instead of catching up
                 return
             sent = since
-            for row in rows:
-                yield events.encode("message", render.ui_message(row), row["seq"])
-                sent = row["seq"]
+            for message in self.ui_messages(rows):
+                yield events.encode("message", message, message["seq"])
+                sent = message["seq"]
             yield events.encode("users", self.state.users_payload())
             next_touch = 0.0
             while True:
@@ -523,7 +629,7 @@ class WebApi:
         rows = self.store.ui_after(after, REPLAY_MAX + 1) if after <= latest else []
         return self.json({"server_time": self.state.now(), "latest_seq": latest,
                           "reset": after > latest or len(rows) > REPLAY_MAX,
-                          "messages": [render.ui_message(row) for row in rows[:REPLAY_MAX]],
+                          "messages": self.ui_messages(rows[:REPLAY_MAX]),
                           "users": self.state.users_payload(), "status": self.state.status_summary(),
                           "banner": self.state.banner(), "archived": self.store.archived_channels()}, req)
 
@@ -659,6 +765,21 @@ class WebApi:
         banner = self.state.set_banner(text)
         self.audit(req, "banner %s by an admin" % ("changed" if text else "cleared"))
         return self.json({"banner": banner})
+
+    def admin_image(self, req, q):
+        """{"name", "delete": true}: remove a posted image. The message that
+        links it stays; the picture is gone and can't be posted again."""
+        data = self.body(req)
+        self.require_admin(req)
+        name = data.get("name")
+        if not isinstance(name, str) or not images.NAME.match(name) or data.get("delete") is not True:
+            raise ApiError(400, 'send {"name": "<image name>", "delete": true}')
+        if not self.store.delete_image(name):
+            raise ApiError(404, "there is no such image")
+        images.remove(image_dir(self.cfg), name)
+        self.audit(req, "image %s removed by an admin" % name)
+        self.state.hub.publish("image", {"name": name, "deleted": True})
+        return self.json({"name": name, "deleted": True})
 
 
 # -- validation and formatting ------------------------------------------------------

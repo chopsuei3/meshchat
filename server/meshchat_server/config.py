@@ -91,6 +91,13 @@ class Config:
     admin_cidrs: list = field(default_factory=lambda: parse_cidrs(DEFAULT_ADMIN_CIDRS))
     admin_password_hash: str = ""
 
+    public_url: str = ""  # how other stations reach this server; "" means http://<node>.local.mesh:<port>
+
+    images: str = "yes"  # who may post images: yes (anyone), admins, no
+    image_max_kb: int = 600  # largest image accepted, after the browser shrinks it
+    image_total_mb: int = 500  # no more uploads once the images take this much
+    image_dir: str = ""  # "" means images/ next to db_path
+
     db_path: str = "/var/lib/meshchat-server/meshchat.db"
     backup_dir: str = ""  # "" means backups/ next to db_path
     backup_keep: int = 7  # 0 turns nightly backups off
@@ -153,6 +160,20 @@ def load_config(path):
     classic = get("http", "classic_ui")
     if classic:
         cfg.classic_ui = classic.lower() in ("1", "yes", "true", "on")
+    cfg.public_url = (get("http", "public_url", "") or "").rstrip("/")
+    if cfg.public_url and not re.match(r"https?://[^\s/]+\Z", cfg.public_url):
+        raise ConfigError("[http] public_url must look like http://host:port, got %r" % cfg.public_url)
+
+    cfg.images = (get("images", "uploads", cfg.images) or cfg.images).lower()
+    if cfg.images not in ("yes", "admins", "no"):
+        raise ConfigError("[images] uploads must be yes, admins or no, got %r" % cfg.images)
+    cfg.image_max_kb = number("images", "max_kb", cfg.image_max_kb)
+    cfg.image_total_mb = number("images", "max_total_mb", cfg.image_total_mb)
+    image_dir = get("images", "dir")
+    if image_dir:
+        cfg.image_dir = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(path)), image_dir))
+    if not 16 <= cfg.image_max_kb <= 8192 or cfg.image_total_mb < 1:
+        raise ConfigError("[images] max_kb must be 16 to 8192 and max_total_mb at least 1")
 
     cfg.max_message_length = number("ui", "max_message_length", cfg.max_message_length)
     cfg.send_burst = number("ui", "send_burst", cfg.send_burst)
@@ -217,6 +238,18 @@ def load_config(path):
     if cfg.discovery_host:
         discovery_address(cfg.discovery_host)
     return cfg
+
+
+def public_url(cfg):
+    """How other stations reach this server, for links in messages."""
+    if cfg.public_url:
+        return cfg.public_url
+    host = cfg.node if "." in cfg.node else cfg.node + (cfg.domain_suffix or "")
+    return "http://%s:%d" % (host, cfg.port)
+
+
+def image_dir(cfg):
+    return cfg.image_dir or os.path.join(os.path.dirname(os.path.abspath(cfg.db_path)), "images")
 
 
 def parse_cidrs(raw):

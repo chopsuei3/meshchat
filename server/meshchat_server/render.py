@@ -49,6 +49,10 @@ inserts ``html`` (and nothing else) as markup; all other fields go in as text.
 Mentions are a text convention: "@CALL" as a word of its own, outside links.
 They are matched on the call sign only (base_call), so @kn6skp, @KN6SKP-1
 and @KN6SKP/M all mention KN6SKP. Stock MeshChat shows them as plain text.
+
+Replies are a text convention too: a first line "↪ CALL: start of the
+message answered…", which stock MeshChat shows as a readable quote. This
+server links it to the message it quotes, and counts it as a mention of CALL.
 """
 
 import html
@@ -73,6 +77,8 @@ _MENTION = re.compile(
     r"(?<![\w@./:-])@(?P<call>(?=[A-Za-z0-9/]*[A-Za-z])[A-Za-z0-9]+(?:/[A-Za-z0-9]+)*(?:-[0-9]{1,2})?)"
     r"(?![\w@-]|[./:]\w)")
 _SSID = re.compile(r"-[0-9]{1,2}\Z")
+REPLY_MARK = "↪"  # ↪
+_REPLY = re.compile(r"↪ ([A-Za-z0-9/_.-]{1,32}): ([^\n]{1,200})\n")
 
 
 def escape(text):
@@ -155,9 +161,42 @@ def message_html(text):
     return render_text(text)[0]
 
 
+def parse_reply(text):
+    """(call sign, quoted start, the reply itself) when the text starts with
+    a reply line, else None."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    m = _REPLY.match(text)
+    if not m or not text[m.end():].strip():
+        return None
+    return m.group(1), m.group(2).strip(), text[m.end():]
+
+
+def snippet_matches(snippet, text):
+    """Whether a reply's quoted start is the start of ``text`` (spacing and
+    a trailing "…" aside; a quoted reply is matched on its own words)."""
+    reply = parse_reply(text)
+    if reply:
+        text = reply[2]
+    quoted = " ".join(snippet.rstrip("…").split())
+    return bool(quoted) and " ".join(text.split()).startswith(quoted)
+
+
+def analyze(text):
+    """{"html", "mentions", "reply"} for message text. A reply's first line
+    is left out of the HTML (the UI shows it as a quote) and its call sign
+    counts as mentioned; @mentions inside the quote don't count."""
+    reply = parse_reply(text)
+    markup, calls = render_text(reply[2] if reply else text)
+    if reply:
+        base = base_call(reply[0])
+        calls = [base] + [c for c in calls if c != base]
+    return {"html": markup, "mentions": calls,
+            "reply": {"call": reply[0], "snippet": reply[1]} if reply else None}
+
+
 def mentions(text):
-    """Base call signs a message mentions."""
-    return render_text(text)[1]
+    """Base call signs a message mentions (a reply mentions whom it answers)."""
+    return analyze(text)["mentions"]
 
 
 def node_url(node, platform):
@@ -176,7 +215,10 @@ def node_url(node, platform):
 def ui_message(row):
     """The JSON object the UI gets for one stored message."""
     text = row["text"]
-    markup, calls = render_text(text)
+    parts = analyze(text)
+    reply = parts["reply"]
+    if reply is not None:
+        reply = dict(reply, id=row.get("reply_to"))
     return {
         "seq": row["seq"],
         "id": row["id"],
@@ -187,8 +229,9 @@ def ui_message(row):
         "platform": row["platform"],
         "channel": row["channel"],
         "text": text,
-        "html": markup,
-        "mentions": calls,
+        "html": parts["html"],
+        "mentions": parts["mentions"],
+        "reply": reply,
     }
 
 

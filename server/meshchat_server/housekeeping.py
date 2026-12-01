@@ -37,8 +37,9 @@
 #   and be marked in reasonable ways as differentiate it from the original
 #   version
 
-"""Jobs the server runs on its own: the nightly SQLite backup and archiving
-channels that have been quiet for auto_archive_days."""
+"""Jobs the server runs on its own: the nightly SQLite backup (with a copy of
+the posted images beside it) and archiving channels that have been quiet
+for auto_archive_days."""
 
 import asyncio
 import datetime
@@ -47,6 +48,8 @@ import os
 import re
 import sqlite3
 import time
+
+from .config import image_dir
 
 log = logging.getLogger("meshchat.housekeeping")
 
@@ -88,6 +91,24 @@ def backup(db_path, directory, keep, now=None):
     os.replace(partial, final)
     prune(directory, keep)
     return final
+
+
+def mirror_images(source, target):
+    """Keep target/ a copy of the posted images: add new ones, drop removed
+    ones. Images never change (their names are hashes), so names suffice."""
+    if not os.path.isdir(source):
+        return 0
+    os.makedirs(target, exist_ok=True)
+    wanted = {n for n in os.listdir(source) if n.endswith(".jpg")}
+    present = {n for n in os.listdir(target) if n.endswith(".jpg")}
+    for name in sorted(wanted - present):
+        partial = os.path.join(target, name + ".partial")
+        with open(os.path.join(source, name), "rb") as src, open(partial, "wb") as dst:
+            dst.write(src.read())
+        os.replace(partial, os.path.join(target, name))
+    for name in present - wanted:
+        os.remove(os.path.join(target, name))
+    return len(wanted - present)
 
 
 def prune(directory, keep):
@@ -154,6 +175,7 @@ class Housekeeper:
         directory = backup_dir(self.cfg)
         try:
             path = await asyncio.to_thread(backup, self.cfg.db_path, directory, self.cfg.backup_keep, now)
+            await asyncio.to_thread(mirror_images, image_dir(self.cfg), os.path.join(directory, "images"))
         except (OSError, sqlite3.Error, BackupError) as e:
             text = "backup to %s failed: %s" % (directory, e)
             log.error(text)

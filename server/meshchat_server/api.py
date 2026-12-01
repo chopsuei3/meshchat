@@ -56,7 +56,8 @@ import sqlite3
 import time
 from urllib.parse import parse_qsl
 
-from . import SERVER_VERSION, discovery, events, protocol, render
+from . import SERVER_VERSION, discovery, events, images, protocol, render
+from .config import image_dir
 from .http import Response
 
 log = logging.getLogger("meshchat.api")
@@ -214,9 +215,12 @@ class State:
 
     def status_summary(self):
         peers = self.peer_list()
+        # synced: per peer, every message up to this seq is on it (the versions
+        # matched while it was this server's newest), for the UI's ticks.
         return {"in_sync": sum(1 for p in peers if p.get("version_match") and not p.get("error")),
                 "peers": len(peers), "discovery_ok": self.discovery.get("ok"),
-                "version": self.window().version, "latest_seq": self.store.latest_seq()}
+                "version": self.window().version, "latest_seq": self.store.latest_seq(),
+                "synced": [{"node": p["node"], "seq": p.get("matched_seq") or 0} for p in peers]}
 
     def health(self):
         """For monitors such as Uptime Kuma: healthy when the database
@@ -262,6 +266,8 @@ class State:
             "window_size": len(window.lines), "messages_stored": self.store.message_count(),
             "messages_shown": self.store.ui_count(), "search": self.store.fts or "like",
             "stream_clients": self.hub.subscribers, "events": list(self.events),
+            "images": {"uploads": self.cfg.images, "count": self.store.image_count(), "bytes": self.store.image_bytes(),
+                       "limit": self.cfg.image_total_mb * 1024 * 1024},
         })
 
 
@@ -317,6 +323,8 @@ class Api:
             return self.static(req, self.cfg.app_dir, "index.html", _APP_HEADERS)
         if path == "/meshchat/alert.mp3":
             return self.static(req, self.cfg.ui_dir, "alert.mp3")
+        if path.startswith(images.PATH):
+            return self.image(req, path[len(images.PATH):])
         if path == "/meshchat/classic" or path.startswith("/meshchat/classic/"):
             return self.classic(req, path[len("/meshchat/classic/"):])
         if path.startswith("/meshchat/"):
@@ -324,6 +332,25 @@ class Api:
         if path == "/":
             return Response(302, [("Location", "/meshchat/"), ("Content-type", "text/plain")], b"/meshchat/\n")
         return self.not_found()
+
+    def body_limits(self):
+        """Request bodies allowed beyond the HTTP server's usual limit."""
+        return {"/api/upload": self.cfg.image_max_kb * 1024}
+
+    def image(self, req, filename):
+        """A posted image. Its name is a hash of its bytes, so it never changes."""
+        name, dot, ext = filename.partition(".")
+        record = self.store.image(name) if images.NAME.match(name) and dot and ext == "jpg" else None
+        if record is None or record["deleted"]:
+            return self.not_found()
+        try:
+            with open(os.path.join(image_dir(self.cfg), name + ".jpg"), "rb") as f:
+                data = f.read()
+        except OSError:
+            return self.not_found()
+        return Response(200, [("Content-type", "image/jpeg"), ("Cache-Control", "public, max-age=31536000, immutable"),
+                              ("X-Content-Type-Options", "nosniff"),
+                              ("Content-Security-Policy", "default-src 'none'; sandbox")], data)
 
     def classic(self, req, name):
         """The stock UI, unchanged. It inserts peer data into the page as HTML
@@ -576,7 +603,7 @@ _CONTENT_TYPES = {
 # This server's UI: nothing but its own files may run or load, so even a
 # rendering bug could not pull in script from a message.
 _APP_HEADERS = (
-    ("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:;"
+    ("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:;"
                                 " media-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'none';"
                                 " object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
     ("X-Content-Type-Options", "nosniff"),

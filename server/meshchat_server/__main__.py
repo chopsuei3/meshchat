@@ -83,7 +83,7 @@ async def serve(cfg):
     store = Store(cfg.db_path)
     state = State(cfg, store)
     api = Api(cfg, store, state)
-    server = HttpServer(api.handle, cfg.bind, cfg.port)
+    server = HttpServer(api.handle, cfg.bind, cfg.port, body_limits=api.body_limits())
     await server.start()
     window = state.window()
     log.info("meshchat-server %s, a modified version of MeshChat 2.18 (reports %s); zone %r node %s platform %s",

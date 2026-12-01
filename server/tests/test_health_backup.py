@@ -149,6 +149,20 @@ class Backup(unittest.TestCase):
         self.cfg.backup_keep = 0
         self.assertFalse(keeper.backup_due(at(3, 30) + 86400))
 
+    def test_images_are_copied_beside_the_backups(self):
+        source = os.path.join(self.dir.name, "images")
+        os.makedirs(source)
+        for name in ("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"):
+            with open(os.path.join(source, name + ".jpg"), "wb") as f:
+                f.write(name.encode())
+        keeper = Housekeeper(self.cfg, self.state)
+        self.loop_run(keeper.run_backup(time.time()))
+        copies = os.path.join(self.dir.name, "backups", "images")
+        self.assertEqual(sorted(os.listdir(copies)), ["aaaaaaaaaaaaaaaa.jpg", "bbbbbbbbbbbbbbbb.jpg"])
+        os.remove(os.path.join(source, "aaaaaaaaaaaaaaaa.jpg"))  # an admin removed it
+        self.assertEqual(housekeeping.mirror_images(source, copies), 0)
+        self.assertEqual(os.listdir(copies), ["bbbbbbbbbbbbbbbb.jpg"])
+
     def test_failure_is_logged_not_raised(self):
         self.cfg.backup_dir = os.path.join(self.dir.name, "file-in-the-way")
         open(self.cfg.backup_dir, "w").close()

@@ -37,4 +37,4 @@
 #   and be marked in reasonable ways as differentiate it from the original
 #   version
 
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.4.0"

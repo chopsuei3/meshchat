@@ -57,6 +57,19 @@ def seed(path):
     store.close()
 
 
+def png(width=64, height=48):
+    """A small real PNG, made with the standard library."""
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\x00" + b"".join(bytes([(x * 4) % 256, (y * 5) % 256, 160]) for x in range(width))
+                    for y in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -299,6 +312,83 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(errors, [])
         context.close()
 
+    def test_replies_reactions_emoji_images_mute_and_align(self):
+        context, page, errors = self.open_page()
+        self.nav(page, "Ops")
+
+        # :shortcodes: suggest as you type, and turn into emoji when sent.
+        page.click("#message")
+        page.keyboard.type("nice :thumbs")
+        page.wait_for_selector("#suggest li:has-text(':thumbs_up:')")
+        page.keyboard.press("Enter")
+        self.assertEqual(page.input_value("#message"), "nice 👍")
+        page.keyboard.type(" :tada: done")
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".line:has-text('nice 👍 🎉 done')")
+
+        # The picker inserts at the caret.
+        page.click("#emoji-btn")
+        page.wait_for_selector(".picker .emoji-btn")
+        page.fill(".picker-search", "fire")
+        page.wait_for_selector(".picker-grid .emoji-btn[aria-label='fire']")
+        page.click(".picker-grid .emoji-btn[aria-label='fire']")
+        self.assertEqual(page.input_value("#message"), "🔥")
+        self.assertTrue(page.is_hidden(".picker"))
+        page.fill("#message", "")
+
+        # Reply: a quote line that links back to the message.
+        original = page.locator(".line[data-id='00000002']")  # "ops normal"
+        original.hover()
+        original.locator("button[aria-label='Reply']").click()
+        self.assertIn("KJ6NET", page.text_content("#replying"))
+        page.keyboard.type("copy, all normal here")
+        page.keyboard.press("Enter")
+        reply = page.locator(".line:has-text('copy, all normal here')")
+        reply.wait_for()
+        self.assertTrue(page.is_hidden("#replying"))
+        self.assertIn("ops normal", reply.locator(".reply-quote").inner_text())
+        reply.locator(".reply-quote").click()
+        page.wait_for_selector(".line.target[data-id='00000002']")
+
+        # Reactions: on and off, kept on this server.
+        original.hover()
+        original.locator(".line-actions button[aria-label='React']").click()
+        page.click(".picker-quick .emoji-btn:has-text('👍')")
+        page.wait_for_selector(".line[data-id='00000002'] .reaction.mine:has-text('1')")
+        page.click(".line[data-id='00000002'] .reaction.mine")
+        page.wait_for_selector(".line[data-id='00000002'] .reaction.mine", state="detached")
+
+        # An image: shrunk to JPEG in the browser, stored here, shown inline.
+        page.set_input_files("#image-file", files=[{"name": "map.png", "mimeType": "image/png", "buffer": png()}])
+        page.wait_for_selector("#attach-img[src^='blob:']")
+        page.fill("#message", "map of the county")
+        page.keyboard.press("Enter")
+        image = page.locator(".line:has-text('map of the county') img.posted")
+        image.wait_for()
+        page.wait_for_function("() => [...document.querySelectorAll('img.posted')].some(i => i.naturalWidth === 64)")
+        self.assertTrue(page.is_hidden("#attach"))
+        self.assertEqual(page.locator(".line:has-text('map of the county') .tick:not([hidden])").count(), 0)  # no peers
+
+        # Mute: no unread count in the title, a quiet badge.
+        page.click("#channel-menu")
+        page.click(".menu button:has-text('Mute #Ops')")
+        page.wait_for_selector(".channel-list li.muted .ch-name:text-is('Ops')")
+        self.nav(page, "Net")
+        self.other_station_posts("ops update while muted", "5eed0301", "Ops", "KJ6NET")
+        page.wait_for_selector(".channel-list li.muted .unread.muted")
+        self.assertFalse(page.title().startswith("("))
+
+        # Your messages on the right, if you like.
+        page.click("#open-settings")
+        page.click("label:has(input[name=align][value=right])")
+        page.keyboard.press("Escape")
+        self.assertIn("mine-right", page.get_attribute("#messages", "class"))
+        self.nav(page, "Ops")
+        align = page.eval_on_selector(".group.mine", "g => getComputedStyle(g).textAlign")
+        self.assertEqual(align, "right")
+        self.assertEqual(errors, [])
+        context.close()
+
     def test_keyboard_tooltips_time_display_and_resizing(self):
         context, page, errors = self.open_page()
         page.click("#messages")
@@ -311,7 +401,7 @@ class BrowserSmoke(unittest.TestCase):
         page.wait_for_function("document.querySelector('#view-title').textContent === 'Everything'")
 
         # Tooltips come up on keyboard focus, not only on hover.
-        page.focus("#message")
+        page.focus("#emoji-btn")
         page.keyboard.press("Shift+Tab")  # the character counter
         self.assertEqual(page.evaluate("document.activeElement.id"), "count")
         page.wait_for_selector("#tip:not([hidden])")

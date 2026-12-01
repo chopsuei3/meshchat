@@ -53,6 +53,9 @@ Schema 3 adds the call signs each message mentions, this server's channel
 archive, and the ids of purged messages. Purging deletes only messages
 outside the sync window, so the window (and messages_version) never change;
 their ids are kept so a peer that still has them cannot bring them back.
+
+Schema 4 adds the message a reply answers (reply_to), emoji reactions and
+uploaded images. Reactions and images live only on this server.
 """
 
 from __future__ import annotations
@@ -65,7 +68,7 @@ from . import protocol, render
 
 log = logging.getLogger("meshchat.store")
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -101,6 +104,24 @@ CREATE TABLE IF NOT EXISTS purged (
     id   TEXT PRIMARY KEY,          -- a purged message; never stored again
     time INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reactions (
+    message_id TEXT NOT NULL,
+    call_sign  TEXT NOT NULL,       -- upper case
+    emoji      TEXT NOT NULL,
+    epoch      INTEGER NOT NULL,
+    PRIMARY KEY (message_id, call_sign, emoji)
+);
+CREATE TRIGGER IF NOT EXISTS reactions_cleanup AFTER DELETE ON messages BEGIN
+    DELETE FROM reactions WHERE message_id = old.id;
+END;
+CREATE TABLE IF NOT EXISTS images (
+    name      TEXT PRIMARY KEY,     -- file name without .jpg: start of its SHA-256
+    call_sign TEXT NOT NULL,        -- who uploaded it
+    address   TEXT NOT NULL,        -- from where
+    epoch     INTEGER NOT NULL,
+    size      INTEGER NOT NULL,
+    deleted   INTEGER NOT NULL DEFAULT 0
+);
 """
 
 # Schema 2: display fields of each line, as the stock UI's pattern sees them.
@@ -127,8 +148,9 @@ CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE ON messages BEGIN
     INSERT INTO messages_fts (rowid, {cols}) VALUES (new.seq, new.body, new.call_sign, new.node, new.channel);
 END;
 """.format(cols=_FTS_COLUMNS)
-_UI_SELECT = "SELECT m.seq, m.id, m.epoch, m.call_sign, m.node, m.platform, m.channel, m.body FROM messages m"
-_UI_FIELDS = ("seq", "id", "epoch", "call_sign", "node", "platform", "channel", "text")
+_UI_SELECT = ("SELECT m.seq, m.id, m.epoch, m.call_sign, m.node, m.platform, m.channel, m.body, m.reply_to"
+              " FROM messages m")
+_UI_FIELDS = ("seq", "id", "epoch", "call_sign", "node", "platform", "channel", "text", "reply_to")
 _LIKE_COLUMNS = ("body", "call_sign", "node", "channel")
 
 
@@ -151,6 +173,9 @@ class Store:
                 self.db.execute("ALTER TABLE messages ADD COLUMN %s %s" % (name, kind))
             if missing:
                 self._backfill_ui_columns()
+            if "reply_to" not in columns:
+                self.db.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT")
+                self._backfill_replies()
             self.db.executescript(_UI_INDEXES)
             self.db.execute("INSERT OR REPLACE INTO meta (name, value) VALUES ('schema_version', ?)",
                             (str(SCHEMA_VERSION),))
@@ -162,6 +187,32 @@ class Store:
                             " mentions = ? WHERE seq = ?", [_ui_values(bytes(raw)) + (seq,) for seq, raw in rows])
         if rows:
             log.info("schema %d: display fields filled in for %d stored messages", SCHEMA_VERSION, len(rows))
+
+    def _backfill_replies(self):
+        rows = self.db.execute("SELECT seq, epoch, channel, body FROM messages WHERE body LIKE ?",
+                               (render.REPLY_MARK + " %",)).fetchall()
+        for seq, _, _, body in rows:
+            calls = render.mentions(body)
+            self.db.execute("UPDATE messages SET mentions = ? WHERE seq = ?",
+                            (" %s " % " ".join(calls) if calls else None, seq))
+        self._link_replies(rows)
+
+    def _link_replies(self, rows):
+        """Set reply_to for the replies among [(seq, epoch, channel, body)]:
+        the newest earlier message in the same channel from the quoted call
+        sign that starts with the quoted words."""
+        for seq, epoch, channel, body in rows:
+            reply = render.parse_reply(body or "")
+            if reply is None:
+                continue
+            candidates = self.db.execute(
+                "SELECT id, body FROM messages WHERE body IS NOT NULL AND channel = ? AND call_sign = ? COLLATE NOCASE"
+                " AND seq != ? AND epoch <= ? ORDER BY epoch DESC, seq DESC LIMIT 200",
+                (channel, reply[0], seq, epoch)).fetchall()
+            for msg_id, text in candidates:
+                if render.snippet_matches(reply[1], text):
+                    self.db.execute("UPDATE messages SET reply_to = ? WHERE seq = ?", (msg_id, seq))
+                    break
 
     def _setup_fts(self):
         """The full-text mode in use: "trigram", "unicode61" or None (LIKE)."""
@@ -225,19 +276,25 @@ class Store:
                 continue
             candidates[parsed[0]] = (parsed[1], line)
         inserted = []
+        replies = []
         with self.db:
             for token, (epoch, line) in candidates.items():
                 if not epoch < valid_time:
                     continue
                 msg_id = token.decode("ascii")
+                values = _ui_values(line)
                 cur = self.db.execute(
                     "INSERT OR IGNORE INTO messages (id, idnum, epoch, raw, received, source,"
                     " body, call_sign, node, platform, channel, mentions)"
                     " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM purged WHERE id = ?)",
-                    (msg_id, protocol.lua_hex(token), epoch, line, int(now), source) + _ui_values(line) + (msg_id,),
+                    (msg_id, protocol.lua_hex(token), epoch, line, int(now), source) + values + (msg_id,),
                 )
                 if cur.rowcount:
                     inserted.append(line)
+                    if values[0] and values[0].startswith(render.REPLY_MARK):
+                        replies.append((cur.lastrowid, epoch, values[4], values[0]))
+            # After the whole batch, so a reply finds a message that came with it.
+            self._link_replies(replies)
         return inserted
 
     def has_id(self, msg_id):
@@ -439,6 +496,66 @@ class Store:
                                 [(msg_id, int(now)) for _, msg_id in rows])
             self.db.executemany("DELETE FROM messages WHERE seq = ?", [(seq,) for seq, _ in rows])
         return len(rows)
+
+    # -- reactions (this server only) ----------------------------------------
+
+    def set_reaction(self, msg_id, call_sign, emoji, on, now):
+        with self.db:
+            if on:
+                self.db.execute("INSERT OR IGNORE INTO reactions (message_id, call_sign, emoji, epoch) VALUES (?, ?, ?, ?)",
+                                (msg_id, call_sign.upper(), emoji, int(now)))
+            else:
+                self.db.execute("DELETE FROM reactions WHERE message_id = ? AND call_sign = ? AND emoji = ?",
+                                (msg_id, call_sign.upper(), emoji))
+
+    def reaction_counts(self, msg_id, call_sign):
+        """(different emoji on the message, reactions by this call sign on it)."""
+        return self.db.execute("SELECT COUNT(DISTINCT emoji), COALESCE(SUM(call_sign = ?), 0) FROM reactions"
+                               " WHERE message_id = ?", (call_sign.upper(), msg_id)).fetchone()
+
+    def reactions_for(self, ids):
+        """{message id: [{"emoji", "calls"}]}, each emoji in the order it was
+        first used and its call signs in the order they reacted."""
+        ids = list(dict.fromkeys(ids))
+        out = {}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            rows = self.db.execute("SELECT message_id, emoji, call_sign FROM reactions WHERE message_id IN (%s)"
+                                   " ORDER BY epoch, rowid" % ",".join("?" * len(chunk)), chunk)
+            for msg_id, emoji, call_sign in rows:
+                entries = out.setdefault(msg_id, [])
+                entry = next((e for e in entries if e["emoji"] == emoji), None)
+                if entry is None:
+                    entry = {"emoji": emoji, "calls": []}
+                    entries.append(entry)
+                entry["calls"].append(call_sign)
+        return out
+
+    # -- images (this server only) ---------------------------------------------
+
+    def add_image(self, name, call_sign, address, size, now):
+        """Record an upload; False if this exact image was already there."""
+        with self.db:
+            cur = self.db.execute("INSERT OR IGNORE INTO images (name, call_sign, address, epoch, size) VALUES (?, ?, ?, ?, ?)",
+                                  (name, call_sign, address, int(now), size))
+            if not cur.rowcount:
+                self.db.execute("UPDATE images SET deleted = 0 WHERE name = ?", (name,))
+        return bool(cur.rowcount)
+
+    def image(self, name):
+        row = self.db.execute("SELECT name, call_sign, address, epoch, size, deleted FROM images WHERE name = ?",
+                              (name,)).fetchone()
+        return dict(zip(("name", "call_sign", "address", "epoch", "size", "deleted"), row)) if row else None
+
+    def image_bytes(self):
+        return self.db.execute("SELECT COALESCE(SUM(size), 0) FROM images WHERE deleted = 0").fetchone()[0]
+
+    def image_count(self):
+        return self.db.execute("SELECT COUNT(*) FROM images WHERE deleted = 0").fetchone()[0]
+
+    def delete_image(self, name):
+        with self.db:
+            return bool(self.db.execute("UPDATE images SET deleted = 1 WHERE name = ? AND deleted = 0", (name,)).rowcount)
 
     # -- users ------------------------------------------------------------
 

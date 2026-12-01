@@ -14,7 +14,7 @@ import time
 import unittest
 
 from meshchat_server import render
-from meshchat_server.store import Store
+from meshchat_server.store import SCHEMA_VERSION, Store
 from tests.test_history import NOW, line
 from tests.test_webapi import WebApiCase, peer_line
 
@@ -98,7 +98,7 @@ class MentionStore(unittest.TestCase):
         db.commit()
         db.close()
         self.store = Store(self.path)
-        self.assertEqual(self.store.get_meta("schema_version"), "3")
+        self.assertEqual(self.store.get_meta("schema_version"), str(SCHEMA_VERSION))
         self.assertEqual([r["id"] for r in self.store.ui_page(mention="KN6SKP")], ["00000005", "00000003", "00000001"])
 
 
