@@ -56,9 +56,9 @@ import sqlite3
 import time
 from urllib.parse import parse_qsl
 
-from . import SERVER_VERSION, discovery, events, images, protocol, render
-from .config import image_dir
-from .http import Response
+from . import SERVER_VERSION, discovery, events, files, images, protocol, render
+from .config import file_dir, image_dir
+from .http import Response, StreamResponse
 
 log = logging.getLogger("meshchat.api")
 
@@ -97,6 +97,7 @@ class State:
         self.clock = clock
         self.sync_status = {}  # node -> epoch of last good sync
         self.services = []  # MeshChat services last discovered, for meshchat_nodes
+        self.remote_files = {}  # "name:port" -> that peer's shared files
         self.peers = {}  # "name:port" -> this server's view of that peer, for the UI
         self.discovery = {"configured": bool(cfg.discovery_host)}
         self.events = collections.deque(maxlen=100)  # recent sync and discovery changes
@@ -335,7 +336,10 @@ class Api:
 
     def body_limits(self):
         """Request bodies allowed beyond the HTTP server's usual limit."""
-        return {"/api/upload": self.cfg.image_max_kb * 1024}
+        limits = {"/api/upload": self.cfg.image_max_kb * 1024}
+        if self.cfg.files:
+            limits["/api/files"] = self.cfg.file_max_mb * 1024 * 1024
+        return limits
 
     def image(self, req, filename):
         """A posted image. Its name is a hash of its bytes, so it never changes."""
@@ -498,23 +502,51 @@ class Api:
         out.sort(key=lambda u: u["epoch"] if u["epoch"] is not None else 0, reverse=True)
         return self.json(out)
 
-    # File sharing is disabled: no local files, uploads rejected.
+    # File sharing ([files] sharing). Uploads and deletes go through /api/files.
+
+    def file_list(self):
+        """Files here and on the peers currently in the zone."""
+        cfg = self.cfg
+        here = "%s:%d" % (cfg.node, cfg.port)
+        out = [dict(f, node=here, platform=cfg.platform, local=1) for f in files.listing(file_dir(cfg))]
+        for peer, entries in self.state.remote_files.items():
+            if peer in self.state.peers:
+                out += [dict(f, local=0) for f in entries]
+        out.sort(key=lambda f: f["epoch"], reverse=True)
+        return out
+
+    def file_stats(self):
+        return files.stats(file_dir(self.cfg), self.cfg.file_total_mb * 1024 * 1024)
 
     def local_files_raw(self, req, params):
+        if self.cfg.files:
+            return self.raw_with_md5(files.raw_lines(file_dir(self.cfg), self.cfg.node, self.cfg.port, self.cfg.platform))
         return self.raw_with_md5(b"")
 
     def file_download(self, req, params):
+        if self.cfg.files:
+            name = params.get("file", b"").decode("utf-8", "replace")
+            path = files.find(file_dir(self.cfg), name)
+            if path:
+                size = os.path.getsize(path)
+                return StreamResponse(200, [
+                    ("Content-type", "application/octet-stream"), ("Content-Length", str(size)),
+                    ("Content-Disposition", files.disposition(name)), ("X-Content-Type-Options", "nosniff"),
+                    ("Content-Security-Policy", "default-src 'none'; sandbox")], files.chunks(path))
         return self.error("no file")
 
     def delete_file(self, req, params):
         return self.error("no file")
 
     def files(self, req, params):
+        if self.cfg.files:
+            return self.json({"stats": self.file_stats(), "files": self.file_list()})
         stats = {"total": 0, "used": 0, "files": 0, "files_free": 0, "allowed": 0}
         return self.json({"stats": stats, "files": []})
 
     def upload_file(self, req, params):
-        response = self.json({"status": 500, "response": "File sharing is disabled on this server"})
+        response = self.json({"status": 500, "response": "Upload files from the Files page" if self.cfg.files else
+                              "File sharing is disabled on this server"})
         response.close = req.body_too_large
         return response
 

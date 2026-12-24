@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<!-- Shared files page for meshchat-server. MODIFIED VERSION OF MESHCHAT: derived from
+     MeshChat by Tim Wilkinson (KN6PLV) and Trevor Paskett (K7FPV). Part of AREDN.
+     GPLv3 with the AREDN Additional Terms; see meshchat_server/__init__.py. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff">
+<title>MeshChat files</title>
+<script src="/meshchat/theme.js"></script>
+<link rel="stylesheet" href="/meshchat/app.css">
+<link rel="stylesheet" href="/meshchat/files.css">
+<link rel="icon" href="/meshchat/icon.svg" type="image/svg+xml">
+<script type="module" src="/meshchat/files.js"></script>
+</head>
+<body class="files-page">
+<main class="files-main">
+  <div class="status-head">
+    <h1>Shared files</h1>
+    <a href="/meshchat/" class="link-btn">Back to chat</a>
+  </div>
+  <p class="muted" id="where"></p>
+  <form id="upload" class="files-upload">
+    <label for="file">Add a file</label>
+    <input type="file" id="file" required>
+    <button type="submit" class="button" id="send">Upload</button>
+    <progress id="progress" max="100" value="0" hidden></progress>
+  </form>
+  <p class="help" id="room"></p>
+  <p id="note" role="status"></p>
+  <p id="error" class="error" role="alert"></p>
+  <div class="files-scroll">
+    <table>
+      <thead><tr><th>File</th><th>Size</th><th>Stored on</th><th>Added</th><th><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody id="list"></tbody>
+    </table>
+  </div>
+  <p id="empty" class="muted" hidden>No files shared yet.</p>
+</main>
+</body>
+</html>

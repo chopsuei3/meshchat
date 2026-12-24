@@ -49,7 +49,8 @@ messages_raw only when the versions differ. Differences from upstream:
   be reached or gives a broken answer, the last known list stays in use,
   across restarts too, and discovery is retried; only a real answer can
   change it.
-* Peers' file lists (local_files_raw) are not fetched: file sharing is off.
+* Peers' file lists (local_files_raw) are fetched once a minute, and only
+  when [files] sharing is on.
 * The remote version is compared with surrounding whitespace stripped. The
   Lua loop compares the body including its trailing newline, so it never
   matches and always downloads messages_raw.
@@ -65,7 +66,7 @@ import logging
 import time
 from urllib.parse import quote
 
-from . import discovery, protocol
+from . import discovery, files, protocol
 from .config import discovery_address
 from .http import ConnectFailed, HttpClientError, http_get
 
@@ -103,6 +104,7 @@ class Syncer:
         self.discovered = []
         self.non_meshchat_until = {}
         self._next_discovery = 0
+        self._next_files = {}
         self._peer_ok = {}
         self._discovery_ok = None
         self._self_name = base_name(cfg.node)
@@ -275,6 +277,8 @@ class Syncer:
                 log.debug("%r: %d user entries updated", peer, changed)
                 self.state.users_changed()
 
+        await self._sync_files(peer)
+
         my_seq = self.state.store.latest_seq()  # what the version below covers
         my_version = self.state.window().version
         result = await self._get(peer.host, peer.port, "/cgi-bin/meshchat?action=messages_version")
@@ -304,6 +308,19 @@ class Syncer:
         if inserted:
             log.info("%d new message(s) from %r", len(inserted), peer)
             self.state.log_event("info", "%d new message(s) from %r" % (len(inserted), peer), peer.name)
+
+    async def _sync_files(self, peer):
+        key = repr(peer)
+        if not self.cfg.files or self.clock() < self._next_files.get(key, 0):
+            return
+        self._next_files[key] = self.clock() + 60
+        try:
+            result = await self._get(peer.host, peer.port, "/cgi-bin/meshchat?action=local_files_raw")
+        except HttpClientError as e:
+            log.debug("%r: no file list: %s", peer, e)
+            return
+        if self._md5_ok(result):
+            self.state.remote_files[key] = files.parse_raw(result.body)
 
     @staticmethod
     def _md5_ok(result):

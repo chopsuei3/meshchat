@@ -65,11 +65,11 @@ import os
 import re
 import secrets
 import time
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 
-from . import SERVER_VERSION, events, images, protocol, render
+from . import SERVER_VERSION, events, files, images, protocol, render
 from .admin import Admin, verify_password
-from .config import image_dir, public_url
+from .config import file_dir, image_dir, public_url
 from .http import Response, StreamResponse
 
 log = logging.getLogger("meshchat.webapi")
@@ -238,6 +238,8 @@ class WebApi:
             "/api/send": {"POST": self.send},
             "/api/react": {"POST": self.react},
             "/api/upload": {"POST": self.upload},
+            "/api/files": {"GET": self.files, "POST": self.file_upload},
+            "/api/files/delete": {"POST": self.file_delete},
             "/api/stream": {"GET": self.stream},
             "/api/poll": {"GET": self.poll},
             "/api/export": {"GET": self.export},
@@ -261,7 +263,8 @@ class WebApi:
                                [("Allow", ", ".join(allow))])
             if req.body_too_large:
                 raise ApiError(413, "the image is larger than %d KB" % self.cfg.image_max_kb
-                               if req.path == "/api/upload" else "the request body is too large")
+                               if req.path == "/api/upload" else "files can be at most %d MB" % self.cfg.file_max_mb
+                               if req.path == "/api/files" and self.cfg.files else "the request body is too large")
             if req.method == "POST" and not same_origin(req):
                 raise ApiError(403, "requests from pages on other sites are refused")
             result = handler(req, Query(req.query))
@@ -361,7 +364,7 @@ class WebApi:
             "nets_channel": cfg.nets_channel, "window_size": cfg.window_size,
             "auto_archive_days": cfg.auto_archive_days, "purge_min_age_days": cfg.purge_min_age_days,
             "banner": self.state.banner(), "admin": self.admin.describe(req),
-            "images": self.image_policy(req), "public_url": public_url(cfg),
+            "images": self.image_policy(req), "public_url": public_url(cfg), "files": cfg.files,
         })
 
     def messages(self, req, q):
@@ -568,6 +571,52 @@ class WebApi:
         path = images.PATH + name + ".jpg"
         return self.json({"name": name, "path": path, "url": public_url(self.cfg) + path, "width": width,
                           "height": height, "size": len(data)})
+
+    # -- shared files -----------------------------------------------------------------
+
+    def _need_files(self):
+        if not self.cfg.files:
+            raise ApiError(403, "file sharing is turned off on this server")
+
+    def files(self, req, q):
+        self._need_files()
+        cfg = self.cfg
+        out = []
+        for f in self.api.file_list():
+            local = bool(f["local"])
+            link = ("/cgi-bin/meshchat?action=file_download&file=" + quote(f["file"], safe="") if local
+                    else files.url(f["node"], f["file"], cfg.domain_suffix))
+            out.append(dict(f, local=local, url=link))
+        return self.json({"files": out, "stats": self.api.file_stats(), "max_mb": cfg.file_max_mb,
+                          "node": cfg.node, "zone": cfg.zone}, req)
+
+    def file_upload(self, req, q):
+        """A file as the raw request body (?name=)."""
+        self._need_files()
+        if not req.body:
+            raise ApiError(400, "the file is empty")
+        allowed, wait = self.upload_limiter.take(client_key(req))
+        if not allowed:
+            raise ApiError(429, "too many uploads; wait %d s" % wait, [("Retry-After", str(wait))])
+        try:
+            name = files.save(file_dir(self.cfg), q.get("name"), req.body, self.cfg.file_total_mb * 1024 * 1024)
+        except files.FileError as e:
+            raise ApiError(e.status, str(e))
+        except OSError as e:
+            log.error("could not save file: %s", e)
+            raise ApiError(500, "the file could not be saved")
+        log.info("file %r (%d KB) uploaded from %s", name, len(req.body) // 1024, client_key(req))
+        return self.json({"file": name, "size": len(req.body)})
+
+    def file_delete(self, req, q):
+        self._need_files()
+        name = self.body(req).get("file")
+        path = files.find(file_dir(self.cfg), name) if isinstance(name, str) else None
+        if not path:
+            raise ApiError(404, "that file isn't on this server")
+        os.remove(path)
+        log.info("file %r deleted from %s", name, client_key(req))
+        return self.json({"deleted": name})
 
     def stream(self, req, q):
         presence = self.presence(q.get("call_sign"), q.get("id"))
