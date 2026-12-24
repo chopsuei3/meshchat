@@ -98,6 +98,10 @@ class Config:
     image_total_mb: int = 500  # no more uploads once the images take this much
     image_dir: str = ""  # "" means images/ next to db_path
 
+    files: bool = False  # file sharing, as in stock MeshChat
+    file_max_mb: int = 10
+    file_total_mb: int = 2000
+
     db_path: str = "/var/lib/meshchat-server/meshchat.db"
     backup_dir: str = ""  # "" means backups/ next to db_path
     backup_keep: int = 7  # 0 turns nightly backups off
@@ -175,6 +179,14 @@ def load_config(path):
     if not 16 <= cfg.image_max_kb <= 8192 or cfg.image_total_mb < 1:
         raise ConfigError("[images] max_kb must be 16 to 8192 and max_total_mb at least 1")
 
+    sharing = get("files", "sharing")
+    if sharing:
+        cfg.files = sharing.lower() in ("1", "yes", "true", "on")
+    cfg.file_max_mb = number("files", "max_mb", cfg.file_max_mb)
+    cfg.file_total_mb = number("files", "max_total_mb", cfg.file_total_mb)
+    if not 1 <= cfg.file_max_mb <= 50 or cfg.file_total_mb < 1:
+        raise ConfigError("[files] max_mb must be 1 to 50 and max_total_mb at least 1")
+
     cfg.max_message_length = number("ui", "max_message_length", cfg.max_message_length)
     cfg.send_burst = number("ui", "send_burst", cfg.send_burst)
     cfg.send_per_minute = number("ui", "send_per_minute", cfg.send_per_minute)
@@ -250,6 +262,10 @@ def public_url(cfg):
 
 def image_dir(cfg):
     return cfg.image_dir or os.path.join(os.path.dirname(os.path.abspath(cfg.db_path)), "images")
+
+
+def file_dir(cfg):
+    return os.path.join(os.path.dirname(os.path.abspath(cfg.db_path)), "files")
 
 
 def parse_cidrs(raw):

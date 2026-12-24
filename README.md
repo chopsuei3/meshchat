@@ -15,7 +15,7 @@ A MeshChat-compatible server in Python for any Linux host on an AREDN mesh (a Ra
 - Sync status page, `/api/health` for monitors, net log export (CSV or text, UTC)
 - Every peer field is escaped (the stock UI allows stored XSS); the stock UI is off by default
 - Nightly SQLite backups
-- MeshChat's own file sharing is off (images are shared as links instead)
+- File sharing as in stock MeshChat, on its own Files page (off until `[files] sharing = yes`)
 
 ## Requirements
 
@@ -73,6 +73,9 @@ To set an admin password, run `cd /opt/meshchat/server && python3 -m meshchat_se
 | `[images] max_kb` | `600` | Largest image accepted |
 | `[images] max_total_mb` | `500` | Space all images may take |
 | `[images] dir` | `images/` next to the database | Where posted images are kept |
+| `[files] sharing` | `no` | Let anyone upload, download and delete shared files |
+| `[files] max_mb` | `10` | Largest file, 1 to 50 |
+| `[files] max_total_mb` | `2000` | Space all shared files may take |
 | `[ui] max_message_length` | `1000` | Longest post from this UI |
 | `[ui] send_burst` | `5` | Posts per client address back to back |
 | `[ui] send_per_minute` | `20` | Sustained posts per minute per client address |

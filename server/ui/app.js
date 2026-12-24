@@ -164,6 +164,7 @@ async function start(me) {
   loadDraft();
   renderBanner();
   $("#image-btn").hidden = !(S.cfg.images && S.cfg.images.allowed);
+  $("#files-link").hidden = !S.cfg.files;
   const link = PERMALINK.exec(location.hash);
   await Promise.all([link ? openPermalink(link[1]) : loadView(), loadUsers(), loadCallSigns()]);
   render("keep"); // mark up @mentions of call signs now known
